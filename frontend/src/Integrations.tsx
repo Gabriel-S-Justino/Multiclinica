@@ -47,10 +47,23 @@ function WhatsAppSetup({member, row, queues}: {member: Membership; row: Integrat
   const action = useAction(member);
   const activeQueues = queues.filter(item => item.active);
   const meta = row.metadata;
-  const [values, setValues] = useState<Record<string, string>>(() => ({
+  const savedValues = () => ({
     phone_number_id: meta.phone_number_id ?? '', account_id: meta.account_id ?? '', graph_version: meta.graph_version ?? '',
     queue_id: meta.queue_id ?? (activeQueues.length === 1 ? activeQueues[0].id : ''), access_token: '', app_secret: '',
-  }));
+  });
+  const [values, setValues] = useState<Record<string, string>>(savedValues);
+  const [formVersion, setFormVersion] = useState(row.version);
+  const [savedWithoutVerification, setSavedWithoutVerification] = useState(false);
+  const changedElsewhere = row.version > formVersion;
+  const unsaved = Object.entries(savedValues()).some(([key, value]) => values[key]?.trim() !== value);
+  const client = useQueryClient();
+  const refresh = () => client.invalidateQueries({queryKey: ['clinic', member.id, '/integrations']});
+  function reloadForm() {
+    setValues(savedValues());
+    setFormVersion(row.version);
+    setSavedWithoutVerification(false);
+    action.clearError();
+  }
   const set = (name: string, value: string) => setValues(old => ({...old, [name]: value}));
   const done = Object.fromEntries(row.steps.map(step => [step.code, step.done]));
   const current = row.steps.find(step => !step.done)?.code;
@@ -61,13 +74,32 @@ function WhatsAppSetup({member, row, queues}: {member: Membership; row: Integrat
 
   function saveAndVerify(event: FormEvent) {
     event.preventDefault();
+    if (changedElsewhere) return;
     void action.run(async () => {
-      const credentials = Object.fromEntries(Object.entries(values).filter(([, value]) => value.trim()).map(([key, value]) => [key, value.trim()]));
-      await action.send('/integrations/whatsapp', {version: row.version, credentials}, 'PUT');
-      await api('/integrations/whatsapp/verify', {});
+      try {
+        const credentials = Object.fromEntries(Object.entries(values).filter(([, value]) => value.trim()).map(([key, value]) => [key, value.trim()]));
+        const saved = await action.send<{version: number}>('/integrations/whatsapp', {version: formVersion, credentials}, 'PUT');
+        setFormVersion(saved.version);
+        setValues(current => ({
+          ...current, graph_version: credentials.graph_version ?? meta.graph_version ?? 'v25.0',
+          access_token: '', app_secret: '',
+        }));
+        setSavedWithoutVerification(true);
+        await api('/integrations/whatsapp/verify', {version: saved.version});
+        setSavedWithoutVerification(false);
+      } finally {
+        await refresh();
+      }
     }, pt.whatsappVerified);
   }
-  const verify = () => void action.run(() => api('/integrations/whatsapp/verify', {}), pt.whatsappVerified);
+  const verify = () => void action.run(async () => {
+    try {
+      await api('/integrations/whatsapp/verify', {version: formVersion});
+      setSavedWithoutVerification(false);
+    } finally {
+      await refresh();
+    }
+  }, pt.whatsappVerified);
   const provision = () => void action.run(() => action.send('/integrations/whatsapp/channel', {version: row.version}), pt.provisionedChannel);
   const delivery = (enabled: boolean) => void action.run(() => action.send('/integrations/whatsapp/delivery', {enabled}), enabled ? pt.deliveryEnabled : pt.deliveryPaused);
 
@@ -81,9 +113,18 @@ function WhatsAppSetup({member, row, queues}: {member: Membership; row: Integrat
       ? <StatusBanner tone="warn" icon="alert" title={pt.credentialsRejected}>{pt.credentialsRejectedHint}</StatusBanner>
       : !health.worker_online
         ? <StatusBanner tone="warn" icon="alert" title={pt.workerOffline}>{pt.workerOfflineHint}</StatusBanner>
+        : (health.oldest_pending_seconds ?? 0) >= 120
+          ? <StatusBanner tone="warn" icon="alert" title={pt.inboundDelayed}/>
         : row.send_enabled
           ? <StatusBanner tone="ok" icon="check" title={pt.whatsappHealthy}>{health.last_event_at ? `${pt.lastMessageReceived} ${formatInstant(health.last_event_at, member.timezone)}.` : pt.noMessagesYet}{health.failed_deliveries > 0 ? ` ${health.failed_deliveries} ${pt.failedDeliveries}` : ''}</StatusBanner>
           : null)}
+    {health && linked && <p className="note">
+      {pt.lastProcessed} {health.last_processed_at ? formatInstant(health.last_processed_at, member.timezone) : pt.noProcessedMessages}
+      {health.oldest_pending_seconds != null && ` · ${pt.oldestPending} ${Math.floor(health.oldest_pending_seconds / 60)} min`}
+      {health.dead_inbound > 0 && ` · ${pt.deadInbound} ${health.dead_inbound}`}
+    </p>}
+    {changedElsewhere && <p className="note" role="alert">{pt.aiChangedElsewhere} <button type="button" className="secondary" disabled={action.busy} onClick={reloadForm}>{pt.aiReload}</button></p>}
+    {savedWithoutVerification && <p className="note" role="status">{pt.whatsappSavedUnverified}</p>}
     <Feedback action={action}/>
     <ol className="setup-steps">
       <Step index={1} title={pt.stepAccount} done={Boolean(done.fill_credentials && done.verify_credentials)}
@@ -106,9 +147,9 @@ function WhatsAppSetup({member, row, queues}: {member: Membership; row: Integrat
             <Label text={pt.graphVersion} hint={pt.graphVersionHint}><input pattern="v[0-9]{1,3}\.0" maxLength={12} placeholder="v25.0" value={values.graph_version} onChange={event => set('graph_version', event.target.value)}/></Label>
           </details>
           <div className="form-actions wide">
-            {editing && <button type="button" className="ghost" disabled={action.busy} onClick={() => setEditing(false)}>{pt.cancel}</button>}
-            {row.configured && !done.verify_credentials && <button type="button" className="secondary" disabled={action.busy} onClick={verify}>{pt.verifyAgain}</button>}
-            <button disabled={action.busy || activeQueues.length === 0}>{action.busy ? pt.loading : pt.saveAndVerify}</button>
+            {editing && <button type="button" className="ghost" disabled={action.busy} onClick={() => {reloadForm(); setEditing(false);}}>{pt.cancel}</button>}
+            {row.configured && !done.verify_credentials && <button type="button" className="secondary" disabled={action.busy || changedElsewhere || unsaved || row.version !== formVersion} onClick={verify}>{pt.verifyAgain}</button>}
+            <button disabled={action.busy || changedElsewhere || activeQueues.length === 0}>{action.busy ? pt.loading : pt.saveAndVerify}</button>
           </div>
         </form>}
       </Step>
@@ -128,7 +169,7 @@ function WhatsAppSetup({member, row, queues}: {member: Membership; row: Integrat
       </Step>
       <Step index={4} title={pt.stepDelivery} done={Boolean(done.enable_delivery)} current={current === 'enable_delivery'}>
         <p className="muted">{pt.deliveryHint}</p>
-        <div className="form-actions"><button disabled={action.busy || !done.verify_meta} onClick={() => delivery(true)}>{pt.enableDelivery}</button></div>
+        <div className="form-actions"><button disabled={action.busy || !done.verify_meta || !done.verify_credentials} onClick={() => delivery(true)}>{pt.enableDelivery}</button></div>
       </Step>
     </ol>
     {row.send_enabled && <p className="note">Para testar, envie “Olá” de outro celular ao número da clínica. Confira se o menu chega como resposta. Se nada chegar, confira a assinatura de <code>messages</code> na Meta e o estado do atendimento automático acima.</p>}
@@ -227,6 +268,10 @@ function AISetup({member, row}: {member: Membership; row: IntegrationState}) {
         <div><h2 id="integration-ai">{pt.ai} <span className="optional-tag">{pt.optional}</span></h2><p className="muted">{pt.aiIntro}</p></div></div>
       <span className={`badge ${meta.enabled === 'true' && row.verification_status === 'verified' ? 'active' : 'inactive'}`}>{meta.enabled === 'true' && row.verification_status !== 'verified' ? pt.aiPendingVerification : meta.enabled === 'true' ? pt.aiOn : pt.aiOff}</span>
     </div>
+    {meta.provider_error && <StatusBanner tone="warn" icon="alert" title={pt.aiProviderIncident}>
+      {pt.aiIncidentReasons[meta.provider_error] ?? pt.error}
+      {meta.provider_retry_at && ` ${pt.aiRetryAt} ${formatInstant(meta.provider_retry_at, member.timezone)}.`}
+    </StatusBanner>}
     <Feedback action={action}/>
     {changedElsewhere && <p className="note" role="alert">{pt.aiChangedElsewhere} <button type="button" className="secondary" disabled={action.busy} onClick={reloadForm}>{pt.aiReload}</button></p>}
     {savedWithoutVerification && <p className="note" role="status">{pt.aiSavedUnverified}</p>}
@@ -272,7 +317,7 @@ export function IntegrationPage({member}: {member: Membership}) {
     <PageHeader title={pt.integrations} description={pt.integrationsDescription}/>
     <p className="note"><Icon name="lock" size={16}/><span>{pt.integrationHint}</span></p>
     {result.isPending || queues.isPending ? <Loading/> : result.isError && !result.data ? <Failure error={result.error}/> : <>
-      {whatsapp && <WhatsAppSetup key="whatsapp" member={member} row={whatsapp} queues={queues.data?.items ?? []}/>}
+      {whatsapp && <WhatsAppSetup key={`whatsapp:${member.id}`} member={member} row={whatsapp} queues={queues.data?.items ?? []}/>}
       {ai && <AISetup key={member.id} member={member} row={ai}/>}
     </>}
   </>;

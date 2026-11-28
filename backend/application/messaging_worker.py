@@ -4,9 +4,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
+from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import Engine, func, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy import Engine, func, or_, select, text
+from sqlalchemy.orm import Session, aliased
 
 from backend.application.messaging_flow import Flow
 from backend.application.messaging_intent import menu_intent
@@ -22,7 +23,7 @@ from backend.infrastructure.messaging_models import (
     MessagingChannel,
     MessagingSession,
 )
-from backend.infrastructure.models import AuditLog
+from backend.infrastructure.models import AuditLog, Tenant
 from backend.infrastructure.portal_models import Message
 from backend.infrastructure.scheduling_models import (
     Appointment,
@@ -40,6 +41,10 @@ STATUS_MATCH_ATTEMPTS = 3
 def lock_channel(db: Session, channel_id: UUID) -> MessagingChannel:
     channel = channel_for(db, channel_id)
     db.execute(text("SELECT public.lock_schedule(:tenant)"), {"tenant": channel.tenant_id})
+    db.refresh(channel)
+    tenant = db.get(Tenant, channel.tenant_id, populate_existing=True)
+    if not channel.active or not tenant or not tenant.active:
+        raise HTTPException(404, "channel_unavailable")
     return channel
 
 
@@ -91,18 +96,25 @@ def session_for(
 
 
 def callback(db: Session, channel: MessagingChannel, payload: dict[str, Any]) -> bool:
+    match = Dispatch.provider_id == payload["id"]
+    if payload.get("dispatch_id"):
+        match = (Dispatch.id == UUID(payload["dispatch_id"])) & or_(
+            match, Dispatch.provider_id.is_(None) & Dispatch.status.in_(("sending", "unknown"))
+        )
     row = db.scalar(
         select(Dispatch)
         .join(MessagingSession, MessagingSession.id == Dispatch.session_id)
         .where(
             Dispatch.tenant_id == channel.tenant_id,
             MessagingSession.channel_id == channel.id,
-            Dispatch.provider_id == payload["id"],
+            match,
         )
         .with_for_update()
     )
     if not row:
         return False
+    if row.provider_id is None:
+        row.provider_id = payload["id"]
     rank = {
         "pending": 0,
         "sending": 0,
@@ -127,37 +139,37 @@ def process_one(engine: Engine, settings: Settings, channel_id: UUID) -> bool:
     with transaction(engine) as db:
         channel = lock_channel(db, channel_id)
         moment = now(db)
-        # Status de entrega não dependem de ordem: os disponíveis são tratados primeiro e
-        # nunca seguram as mensagens dos pacientes.
+        older = aliased(InboundJob)
+        earlier_in_conversation = (
+            select(older.id)
+            .where(
+                older.channel_id == channel.id,
+                older.tenant_id == channel.tenant_id,
+                older.status == "pending",
+                older.kind == "message",
+                older.sequence < InboundJob.sequence,
+                or_(
+                    older.sender_key == InboundJob.sender_key,
+                    older.sender_key.is_(None),
+                    InboundJob.sender_key.is_(None),
+                ),
+            )
+            .exists()
+        )
         job = db.scalar(
             select(InboundJob)
             .where(
                 InboundJob.channel_id == channel.id,
                 InboundJob.tenant_id == channel.tenant_id,
                 InboundJob.status == "pending",
-                InboundJob.kind == "status",
                 InboundJob.available_at <= moment,
+                or_(InboundJob.kind.in_(("status", "consent")), ~earlier_in_conversation),
             )
-            .order_by(InboundJob.sequence)
+            .order_by((InboundJob.kind == "consent").desc(), InboundJob.sequence)
             .limit(1)
             .with_for_update()
         )
         if job is None:
-            # Mensagens seguem a ordem de chegada: uma nova tentativa atrasada segura as
-            # mensagens seguintes do mesmo canal para não responder fora de ordem.
-            job = db.scalar(
-                select(InboundJob)
-                .where(
-                    InboundJob.channel_id == channel.id,
-                    InboundJob.tenant_id == channel.tenant_id,
-                    InboundJob.status == "pending",
-                    InboundJob.kind != "status",
-                )
-                .order_by(InboundJob.sequence)
-                .limit(1)
-                .with_for_update()
-            )
-        if not job or job.available_at > moment:
             return False
         job.attempts += 1
         try:
@@ -211,7 +223,28 @@ def process_one(engine: Engine, settings: Settings, channel_id: UUID) -> bool:
                         session.last_inbound_at or provider_at, provider_at
                     )
                     flow = Flow(db, settings, channel, session, state, moment, str(job.id))
-                    if session.last_provider_at and provider_at < session.last_provider_at:
+                    command = (
+                        payload["text"].strip().casefold() if payload["type"] == "text" else ""
+                    )
+                    if command in {"parar", "retomar"}:
+                        previous = session.consent_at
+                        if (
+                            previous is None
+                            or provider_at > previous
+                            or (
+                                provider_at == previous
+                                and command == "parar"
+                                and not session.opted_out
+                            )
+                        ):
+                            # Stale ordinary messages do not supersede an explicit consent decision.
+                            session.consent_at = provider_at
+                            if session.opted_out != (command == "parar"):
+                                flow.handle(command, "text")
+                        session.last_provider_at = max(
+                            session.last_provider_at or provider_at, provider_at
+                        )
+                    elif session.last_provider_at and provider_at < session.last_provider_at:
                         if state.state != "HUMAN_HANDOFF" and not session.opted_out:
                             flow.say(
                                 "Recebemos uma mensagem anterior. Reconfirme a opção mais recente ou envie menu."
@@ -241,13 +274,13 @@ def process_one(engine: Engine, settings: Settings, channel_id: UUID) -> bool:
                             )
                         session.last_provider_at = provider_at
                     flow.save()
-                job.status, job.error_code = "done", None
+                job.status, job.error_code, job.processed_at = "done", None, now(db)
         except SchedulingError as error:
             job.error_code = error.code
             job.available_at = moment + timedelta(
                 seconds=min(300, 2**job.attempts) + secrets.randbelow(3)
             )
-            if job.attempts >= 8:
+            if job.attempts >= 8 or error.code == "invalid_timestamp":
                 job.status = "dead"
         except Exception:
             # Driver/provider strings may include sensitive values; never persist them.
@@ -345,6 +378,27 @@ def send_one(
         )
         if not row:
             return False
+        if not channel.send_enabled:
+            return False
+        dispatch_id = row.id
+        row.status, row.lease_until = "sending", moment + timedelta(seconds=60)
+
+    with transaction(engine) as db:
+        channel = lock_channel(db, channel_id)
+        moment = now(db)
+        claimed = db.get(Dispatch, dispatch_id)
+        if not claimed or claimed.status != "sending":
+            return True
+        row = claimed
+        if row.lease_until is None or moment >= row.lease_until:
+            row.status, row.error_code = "unknown", "lease_expired"
+            message = db.get(Message, row.message_id)
+            if message:
+                message.delivery_status = "unknown"
+            return True
+        if not channel.send_enabled:
+            row.status, row.lease_until = "pending", None
+            return False
         session, message = db.get(MessagingSession, row.session_id), db.get(Message, row.message_id)
         if not session or not message:
             row.status, row.error_code = "dead", "message_unavailable"
@@ -394,7 +448,7 @@ def send_one(
         if (
             not contact
             or not contact.active
-            or session.opted_out
+            or session.opted_out != row.consent_ack
             or (not in_window and template is None)
         ):
             row.status, row.error_code, message.delivery_status = (
@@ -403,15 +457,16 @@ def send_one(
                 "blocked",
             )
             return True
-        if not channel.send_enabled:
-            return False  # remains queued; no fake delivery success in disabled mode
         if provider is None:
             if not channel.graph_version:
-                return False
+                row.status, row.error_code = "dead", "provider_configuration"
+                message.delivery_status = "dead"
+                return True
             provider = CloudAPI(
                 channel.phone_number_id,
                 channel.graph_version,
                 credentials(db, settings, channel)["access_token"],
+                callback_id=str(row.id),
             )
         destination = unseal(
             settings, channel.tenant_id, "contact", contact.id, "phone", contact.phone_ciphertext
@@ -419,31 +474,22 @@ def send_one(
         content = unseal(
             settings, channel.tenant_id, "message", message.id, "body", message.body_ciphertext
         )
-        dispatch_id, tenant_id, actor_id = row.id, channel.tenant_id, channel.actor_user_id
-        row.status, row.attempts, row.lease_until = (
-            "sending",
-            row.attempts + 1,
-            moment + timedelta(seconds=60),
-        )
-        # Persist intent before I/O. Crash afterwards is unknown, never automatic resend.
-    result, failure = None, None
-    try:
-        result = (
-            provider.send_text(destination, content)
-            if template is None
-            else provider.send_reschedule(destination, template)
-        )
-    except ProviderFailure as error:
-        failure = error
-    except Exception:
-        failure = ProviderFailure("delivery_unknown", ambiguous=True)
-    with transaction(engine) as db:
-        lock_channel(db, channel_id)
-        completed = db.get(Dispatch, dispatch_id)
-        if not completed or completed.tenant_id != tenant_id or completed.status != "sending":
-            return True
-        row = completed
-        message = db.get(Message, row.message_id)
+        tenant_id, actor_id = channel.tenant_id, channel.actor_user_id
+        result, failure = None, None
+        # Hold the clinic lock until I/O finishes, so pause, revocation and
+        # appointment changes cannot commit between authorization and send.
+        try:
+            result = (
+                provider.send_text(destination, content)
+                if template is None
+                else provider.send_reschedule(destination, template)
+            )
+        except ProviderFailure as error:
+            failure = error
+        except Exception:
+            failure = ProviderFailure("delivery_unknown", ambiguous=True)
+        row.attempts += 1
+        row.lease_until = None
         if failure:
             row.error_code = failure.code
             row.status = (
@@ -454,7 +500,7 @@ def send_one(
                 else "dead"
             )
             row.available_at = now(db) + timedelta(
-                seconds=min(300, 2**row.attempts) + secrets.randbelow(5)
+                seconds=max(failure.retry_after, min(300, 2**row.attempts) + secrets.randbelow(5))
             )
         else:
             row.provider_id, row.status, row.error_code = result, "sent", None

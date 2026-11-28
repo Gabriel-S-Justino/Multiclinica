@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import func, select, text
 
+from backend.application import ai_quota
 from backend.application.ai_boundary import AIConfig, Intent, IntentResult, SafeTurn
 from backend.application.portal_access import PortalContext, PortalError
 from backend.application.portal_commands import (
@@ -24,6 +25,7 @@ from backend.infrastructure.chat_intent import ChatIntent
 from backend.infrastructure.fields import seal, unseal
 from backend.infrastructure.messaging_models import (
     Dispatch,
+    InboundJob,
     MessagingChannel,
     MessagingSession,
     WorkerHeartbeat,
@@ -74,6 +76,10 @@ def appsecret_proof(access_token: str, app_secret: str) -> str:
     return hmac.new(app_secret.encode(), access_token.encode(), hashlib.sha256).hexdigest()
 
 
+class AIAuthenticationRejected(PortalError):
+    """The rejection must commit before its 409 response is returned."""
+
+
 class Integrations:
     def __init__(self, ctx: PortalContext) -> None:
         self.ctx, self.db = ctx, ctx.db
@@ -108,7 +114,25 @@ class Integrations:
     def _health(self, channel: MessagingChannel | None, moment: datetime) -> dict[str, Any]:
         seen = self.db.scalar(select(func.max(WorkerHeartbeat.seen_at)))
         failures: dict[str, int] = {}
+        oldest = processed = None
+        dead = 0
         if channel is not None:
+            jobs = (
+                select(InboundJob)
+                .where(
+                    InboundJob.tenant_id == channel.tenant_id, InboundJob.channel_id == channel.id
+                )
+                .subquery()
+            )
+            oldest, processed, dead = self.db.execute(
+                select(
+                    func.min(func.coalesce(jobs.c.received_at, jobs.c.available_at)).filter(
+                        jobs.c.status == "pending"
+                    ),
+                    func.max(jobs.c.processed_at).filter(jobs.c.kind.in_(("message", "consent"))),
+                    func.count().filter(jobs.c.status == "dead"),
+                )
+            ).one()
             failures = {
                 str(code): int(total)
                 for code, total in self.db.execute(
@@ -133,6 +157,11 @@ class Integrations:
             if channel and channel.webhook_verified_at
             else None,
             "failed_deliveries": sum(failures.values()),
+            "dead_inbound": dead,
+            "oldest_pending_seconds": max(0, int((moment - oldest).total_seconds()))
+            if oldest
+            else None,
+            "last_processed_at": processed.isoformat() if processed else None,
             "credentials_rejected": bool(failures.get("provider_unauthorized")),
         }
 
@@ -170,6 +199,14 @@ class Integrations:
                     for key in AI_APPROVAL:
                         metadata.pop(key, None)
                     metadata["enabled"] = "false"
+                if row and bound and values.get("enabled") == "true":
+                    incident = ai_quota.provider_incident(
+                        self.db, self.ctx.tenant_id, row.version, moment
+                    )
+                    if incident:
+                        metadata["provider_error"] = incident[0]
+                        if incident[1]:
+                            metadata["provider_retry_at"] = incident[1].isoformat()
             # Etapas na ordem em que o dono as conclui; cada uma informa se já está pronta.
             steps: list[tuple[str, bool]] = [("fill_credentials", complete)]
             steps.append(("verify_credentials", verified))
@@ -368,6 +405,20 @@ class Integrations:
             )
         ):
             raise PortalError("pause_delivery_first", 409)
+        if (
+            provider == "whatsapp"
+            and row
+            and any(
+                values.get(key) != previous.get(key)
+                for key in ("app_secret", "verify_token", "graph_version")
+            )
+        ):
+            channel = self.db.scalar(
+                select(MessagingChannel).where(MessagingChannel.tenant_id == self.ctx.tenant_id)
+            )
+            if channel is not None:
+                channel.webhook_verified_at = None
+                channel.last_event_at = None
         if row is None:
             row = IntegrationConfig(id=uuid4(), tenant_id=self.ctx.tenant_id, provider=provider)
             self.db.add(row)
@@ -463,7 +514,7 @@ class Integrations:
 
     def verify(self, provider: str, *, expected_version: int | None = None) -> dict[str, str]:
         """Confere as credenciais no provedor e registra a verificação desta versão."""
-        moment = self.ctx.validate(roles={"admin"}, recent=True)
+        moment = self.ctx.validate(lock=provider == "ai", roles={"admin"}, recent=True)
         if provider not in PROVIDER_FIELDS:
             raise PortalError("invalid_integration_fields", 422)
         row = self.db.scalar(
@@ -474,7 +525,7 @@ class Integrations:
             )
             .with_for_update()
         )
-        if provider == "ai" and (row is None or expected_version != row.version):
+        if row is not None and expected_version != row.version:
             raise PortalError("version_conflict", 409)
         values = self._values(row, provider)
         required = AI_CREDENTIALS if provider == "ai" else PROVIDER_FIELDS[provider]
@@ -554,7 +605,9 @@ class Integrations:
                 if exc.response.status_code == 429 or exc.response.status_code >= 500:
                     raise PortalError("provider_unavailable", 503) from None
                 if exc.response.status_code in (401, 403):
-                    raise PortalError("ai_provider_access_denied", 409) from None
+                    row.verified_version, row.verified_at = None, None
+                    self.ctx.audit("integration.ai_verification_revoked", row.id)
+                    raise AIAuthenticationRejected("ai_provider_access_denied", 409) from None
                 if exc.response.status_code == 404:
                     raise PortalError("ai_model_unavailable", 409) from None
                 raise PortalError("provider_verification_failed", 409) from None
@@ -580,6 +633,7 @@ class Integrations:
         )
         if channel is None:
             raise PortalError("channel_unavailable", 409)
+        graph_version = None
         if command.enabled:
             row = self._config("whatsapp")
             values = self._values(row, "whatsapp")
@@ -593,9 +647,10 @@ class Integrations:
                 raise PortalError("verification_required", 409)
             if not (channel.webhook_verified_at or channel.last_event_at):
                 raise PortalError("webhook_not_verified", 409)
+            graph_version = values["graph_version"]
         changed = self.db.scalar(
-            text("SELECT public.set_clinic_whatsapp_delivery(:channel, :enabled)"),
-            {"channel": channel.id, "enabled": command.enabled},
+            text("SELECT public.set_clinic_whatsapp_delivery(:channel, :enabled, :graph)"),
+            {"channel": channel.id, "enabled": command.enabled, "graph": graph_version},
         )
         if not changed:
             raise PortalError("delivery_unavailable", 409)

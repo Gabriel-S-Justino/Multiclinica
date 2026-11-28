@@ -52,6 +52,17 @@ export const pt = {
   accessTokenHint:'Na Meta, abra Configurações do negócio → Usuários do sistema. Selecione o usuário com acesso à conta, gere um token para o app da clínica e inclua whatsapp_business_messaging e whatsapp_business_management.',
   appSecretHint:'Em Configurações do app > Básico > Chave secreta do app.', defaultQueueHint:'Conversas encaminhadas para atendimento humano entram nesta fila.', // pragma: allowlist secret (rótulos da interface)
   graphVersionHint:'Deixe em branco para usar a versão recomendada.',
+  whatsappSavedUnverified:'Os dados do WhatsApp foram salvos. Verifique a conexão novamente.',
+  lastProcessed:'Última entrada processada:', noProcessedMessages:'nenhuma mensagem registrada',
+  inboundDelayed:'O canal tem mensagens de entrada em atraso.',
+  oldestPending:'Entrada mais antiga na fila:', deadInbound:'Entradas com falha definitiva:',
+  aiProviderIncident:'Falha recente no provedor de IA', aiRetryAt:'Nova tentativa a partir de',
+  aiIncidentReasons: {
+    access_denied:'O provedor recusou o acesso.', model_unavailable:'Modelo indisponível.',
+    timeout:'O provedor excedeu o prazo.', transport:'O provedor não respondeu.',
+    rate_limited:'O provedor limitou as chamadas.', provider_unavailable:'Provedor indisponível.',
+    request_rejected:'O provedor rejeitou a solicitação.', invalid_response:'O provedor devolveu uma resposta incompatível.',
+  } as Record<string, string>,
   whatsappVerified:'Conexão confirmada pela Meta: o número pertence à conta informada.',
   linkHint:'Reserva este número para a sua clínica na Multiclinica. O envio continua desligado até o último passo.',
   webhookUrl:'URL de retorno', webhookAfterLink:'Disponível depois de vincular o número.',

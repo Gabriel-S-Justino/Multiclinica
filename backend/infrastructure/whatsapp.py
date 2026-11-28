@@ -9,10 +9,15 @@ from typing import Any, Protocol
 
 import httpx
 
+from backend.infrastructure.http_deadline import post_json
+
 
 class ProviderFailure(Exception):
-    def __init__(self, code: str, *, retryable: bool = False, ambiguous: bool = False):
+    def __init__(
+        self, code: str, *, retryable: bool = False, ambiguous: bool = False, retry_after: int = 0
+    ):
         self.code, self.retryable, self.ambiguous = code, retryable, ambiguous
+        self.retry_after = retry_after
         super().__init__(code)
 
 
@@ -35,6 +40,7 @@ class CloudAPI:
     phone_number_id: str
     graph_version: str
     access_token: str
+    callback_id: str | None = None
 
     def send_text(self, destination: str, text: str) -> str:
         if not 1 <= len(text) <= 4000:
@@ -69,32 +75,31 @@ class CloudAPI:
         if not re.fullmatch(r"\+[1-9][0-9]{7,14}", destination):
             raise ProviderFailure("invalid_message")
         try:
-            # Fixed hostname, TLS verification, bounded timeouts, no redirects/env proxies.
-            with httpx.Client(
-                timeout=httpx.Timeout(10, connect=5), follow_redirects=False, trust_env=False
-            ) as client:
-                response = client.post(
-                    f"https://graph.facebook.com/{self.graph_version}/{self.phone_number_id}/messages",
-                    headers={"Authorization": f"Bearer {self.access_token}"},
-                    json={
-                        "messaging_product": "whatsapp",
-                        "to": destination[1:],
-                        **payload_fields,
-                    },
-                )
+            body = {"messaging_product": "whatsapp", "to": destination[1:], **payload_fields}
+            if self.callback_id:
+                body["biz_opaque_callback_data"] = self.callback_id
+            response = post_json(
+                f"https://graph.facebook.com/{self.graph_version}/{self.phone_number_id}/messages",
+                headers={"Authorization": f"Bearer {self.access_token}"},
+                body=body,
+                deadline=7,
+                connect_timeout=4,
+            )
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # A conexão nem chegou a ser aberta: a Meta não recebeu nada, então é seguro reenviar.
             raise ProviderFailure("connection_failed", retryable=True) from None
         except httpx.HTTPError:
             raise ProviderFailure("delivery_unknown", ambiguous=True) from None
-        if response.status_code == 429:
-            raise ProviderFailure("provider_throttled", retryable=True)
         if response.status_code >= 500:
             raise ProviderFailure("delivery_unknown", ambiguous=True)
-        if response.status_code in {401, 403}:
-            # Token expirado ou sem permissão: o dono precisa trocar a credencial.
-            raise ProviderFailure("provider_unauthorized")
         if response.status_code != 200:
+            code = _error_code(response)
+            if response.status_code == 429 or code in {4, 17, 80007, 130429, 131056}:
+                header = response.headers.get("Retry-After", "")
+                delay = min(int(header), 3600) if re.fullmatch(r"[0-9]{1,10}", header) else 0
+                raise ProviderFailure("provider_throttled", retryable=True, retry_after=delay)
+            if response.status_code in {401, 403} or code in {10, 190, 200}:
+                raise ProviderFailure("provider_unauthorized")
             raise ProviderFailure("provider_rejected")
         try:
             payload: Any = json.loads(response.content)
@@ -104,3 +109,11 @@ class CloudAPI:
             return result
         except (ValueError, TypeError, KeyError, IndexError):
             raise ProviderFailure("delivery_unknown", ambiguous=True) from None
+
+
+def _error_code(response: httpx.Response) -> int | None:
+    try:
+        value = response.json()["error"]["code"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    return value if type(value) is int else None

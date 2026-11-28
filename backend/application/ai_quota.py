@@ -10,6 +10,34 @@ from backend.infrastructure.db import set_tenant
 from backend.infrastructure.messaging_models import AIUsage
 
 
+def provider_incident(
+    db: Session, tenant_id: UUID, version: int, moment: datetime
+) -> tuple[str, datetime | None] | None:
+    latest = list(
+        db.execute(
+            select(AIUsage.provider_error, AIUsage.created_at)
+            .where(
+                AIUsage.tenant_id == tenant_id,
+                AIUsage.config_version == version,
+                AIUsage.status.in_(("complete", "failed")),
+                AIUsage.created_at >= moment - timedelta(minutes=5),
+            )
+            .order_by(AIUsage.created_at.desc(), AIUsage.id.desc())
+            .limit(3)
+        )
+    )
+    if not latest or latest[0][0] is None:
+        return None
+    code, observed_at = latest[0]
+    if code in {"access_denied", "model_unavailable"}:
+        retry_at = observed_at + timedelta(minutes=5)
+    elif len(latest) == 3 and all(row[0] for row in latest):
+        retry_at = observed_at + timedelta(minutes=1)
+    else:
+        retry_at = None
+    return code, retry_at if retry_at and retry_at > moment else None
+
+
 def reserve(
     db: Session,
     tenant_id: UUID,
@@ -21,6 +49,7 @@ def reserve(
     tokens: int,
     monthly_limit: int,
     conversation_limit: int,
+    config_version: int | None = None,
 ) -> UUID | None:
     if (
         not 1 <= tokens <= 32000
@@ -40,6 +69,10 @@ def reserve(
     moment = db.scalar(select(func.clock_timestamp()))
     if not isinstance(moment, datetime):
         raise RuntimeError("clock_unavailable")
+    if config_version is not None:
+        incident = provider_incident(db, tenant_id, config_version, moment)
+        if incident and incident[1]:
+            return None
     period = moment.strftime("%Y-%m")
     # Reconcile interrupted workers under the same tenant lock used for reservations.
     # Keep the request key, so a retry cannot issue the same provider call twice.
@@ -102,6 +135,7 @@ def reserve(
             period=period,
             provider=provider,
             model=model,
+            config_version=config_version,
             reserved_tokens=tokens,
             used_tokens=0,
             status="reserved",
@@ -113,7 +147,13 @@ def reserve(
 
 
 def settle(
-    db: Session, tenant_id: UUID, reservation_id: UUID, used_tokens: int, *, succeeded: bool
+    db: Session,
+    tenant_id: UUID,
+    reservation_id: UUID,
+    used_tokens: int,
+    *,
+    succeeded: bool,
+    provider_error: str | None = None,
 ) -> None:
     set_tenant(db, tenant_id)
     row = db.scalar(
@@ -125,7 +165,11 @@ def settle(
         raise ValueError("invalid_usage")
     target = "complete" if succeeded else "failed"
     if row.status != "reserved":
-        if row.status != target or row.used_tokens != used_tokens:
+        if (row.status, row.used_tokens, row.provider_error) != (
+            target,
+            used_tokens,
+            provider_error,
+        ):
             raise ValueError("usage_conflict")
         return
-    row.used_tokens, row.status = used_tokens, target
+    row.used_tokens, row.status, row.provider_error = used_tokens, target, provider_error

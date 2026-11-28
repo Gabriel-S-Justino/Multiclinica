@@ -243,7 +243,7 @@ class IntegrationDraft(Versioned):
 
 
 class IntegrationVerification(Command):
-    version: int | None = Field(default=None, ge=0)
+    version: int = Field(ge=0)
 
 
 class ChannelProvisionDraft(Versioned):

@@ -3,13 +3,14 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
 
 from backend.application import auth, invitations
 from backend.application.clinic_admin import ClinicAdmin
 from backend.application.inbox import Inbox
-from backend.application.integrations import Integrations
+from backend.application.integrations import AIAuthenticationRejected, Integrations
 from backend.application.platform_admin import PlatformAdmin
 from backend.application.portal_access import PortalContext, PortalError
 from backend.application.portal_commands import (
@@ -568,15 +569,26 @@ def register_portal_routes(
         keyed(request, command)
         return Integrations(ctx).set_delivery(command)
 
-    @app.post("/v1/integrations/{provider}/verify")
+    @app.post("/v1/integrations/{provider}/verify", response_model=dict[str, str])
     def verify_integration(
         provider: Literal["whatsapp", "ai"],
-        command: IntegrationVerification | None = None,
+        request: Request,
+        command: IntegrationVerification,
         ctx: PortalContext = Depends(context),
-    ) -> dict[str, str]:
-        return Integrations(ctx).verify(
-            provider, expected_version=command.version if command else None
-        )
+    ) -> dict[str, str] | JSONResponse:
+        try:
+            return Integrations(ctx).verify(provider, expected_version=command.version)
+        except AIAuthenticationRejected as error:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": error.code,
+                        "message": "Não foi possível concluir a solicitação.",
+                        "correlation_id": request.state.correlation_id,
+                    }
+                },
+                status_code=error.status,
+            )
 
     @app.get("/v1/audit", response_model=Page[AuditView])
     def audit(
