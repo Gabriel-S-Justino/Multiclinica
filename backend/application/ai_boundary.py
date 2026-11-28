@@ -78,6 +78,30 @@ def eligible_turn(turn: SafeTurn) -> bool:
     )
 
 
+# Only send vocabulary needed to classify menu requests. Reject the whole message
+# if it contains unfamiliar words, rather than guessing which parts are sensitive.
+MENU_WORDS = frozenset(
+    """
+    a ao agora agendar agenda agendamento ajuda algum alguma as atendimento
+    boa boas bom cancelar com como conseguir consigo consulta da das de do dos
+    e em eu falar favor fazer gostaria há horário horários hoje humano ir
+    lista listar marcar me menu mostrar não no novas novo novamente o oi olá
+    opções os outro outra para pela pela posso preciso por que quais qual
+    quero reagendar remarcar saber seria serviço serviços sim sobre só tem
+    tenho teria tinha tudo um uma ver voltar vocês
+    """.split()
+)
+
+
+def provider_menu_text(turn: SafeTurn) -> str | None:
+    if not eligible_turn(turn):
+        return None
+    words = re.findall(r"\w+", turn.text.casefold())
+    if not words or not set(words) <= MENU_WORDS:
+        return None
+    return " ".join(words)
+
+
 def interpret_safely(
     provider: IntentInterpreter | None, config: AIConfig, turn: SafeTurn, *, quota_reserved: bool
 ) -> IntentResult:

@@ -1,5 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { api } from './api';
 import { pt } from './locales';
 import { Failure, Feedback, Icon, Label, Loading, PageHeader, formatInstant, useAction, useRemote } from './ui';
@@ -7,6 +8,7 @@ import type { IntegrationState, Membership, Page, Queue } from './types';
 
 /** Cada "interpretação" da IA reserva até 4.096 tokens; o dono pensa em quantidade, não em tokens. */
 const TOKENS_PER_INTERPRETATION = 4096;
+const MAX_MONTHLY_INTERPRETATIONS = Math.min(200_000, Math.floor(1_000_000_000 / TOKENS_PER_INTERPRETATION));
 const providerNames: Record<string, string> = {
   openai: 'OpenAI', anthropic: 'Anthropic (Claude)', gemini: 'Google (Gemini)', openrouter: 'OpenRouter',
 };
@@ -139,6 +141,7 @@ function WhatsAppSetup({member, row, queues}: {member: Membership; row: Integrat
 
 function AISetup({member, row}: {member: Membership; row: IntegrationState}) {
   const action = useAction(member);
+  const client = useQueryClient();
   const meta = row.metadata;
   const perMonth = Number(meta.monthly_tokens ?? 0) / TOKENS_PER_INTERPRETATION;
   const perPatient = Number(meta.conversation_tokens ?? 0) / TOKENS_PER_INTERPRETATION;
@@ -153,11 +156,19 @@ function AISetup({member, row}: {member: Membership; row: IntegrationState}) {
   const [enabled, setEnabled] = useState(meta.enabled === 'true');
   const [open, setOpen] = useState(row.configured);
   const [openedByUser, setOpenedByUser] = useState(false);
-  const invalidLimits = Number(patient) < 1 || Number(monthly) < Number(patient);
+  const [savedWithoutVerification, setSavedWithoutVerification] = useState(false);
+  const [formVersion, setFormVersion] = useState(row.version);
+  const [confirmedEndpoint, setConfirmedEndpoint] = useState('');
+  const changedElsewhere = row.version > formVersion;
+  const endpointChanged = meta.endpoint_changed === 'true';
+  const confirmEndpoint = endpointChanged && provider === meta.provider;
+  const needsConfirmation = confirmEndpoint && (!meta.current_endpoint || confirmedEndpoint !== meta.current_endpoint);
+  const unsavedCredentials = provider !== (meta.provider ?? 'openai') || model.trim() !== (meta.model ?? '') || Boolean(apiKey.trim());
+  const invalidLimits = !Number.isInteger(Number(patient)) || !Number.isInteger(Number(monthly)) || Number(patient) < 1 || Number(patient) > 1000 || Number(monthly) < Number(patient) || Number(monthly) > MAX_MONTHLY_INTERPRETATIONS;
 
   function save(event: FormEvent) {
     event.preventDefault();
-    if (invalidLimits) return;
+    if (invalidLimits || changedElsewhere || needsConfirmation) return;
     const today = new Date().toLocaleDateString('pt-BR');
     const credentials: Record<string, string> = {
       provider, model: model.trim(), enabled: String(enabled && accepted),
@@ -168,33 +179,76 @@ function AISetup({member, row}: {member: Membership; row: IntegrationState}) {
     if (accepted) {
       credentials.data_policy_reference = policyRef.trim() || `${pt.policyAcceptedOn} ${today}`;
       credentials.contract_reference = contractRef.trim() || pt.providerTerms + provider;
+    } else {
+      credentials.data_policy_reference = '';
+      credentials.contract_reference = '';
     }
     void action.run(async () => {
-      await action.send('/integrations/ai', {version: row.version, credentials}, 'PUT');
+      const saved = await action.send<{version: number; verification_status: string}>('/integrations/ai', {
+        version: formVersion, credentials,
+        ...(confirmEndpoint ? {confirmed_endpoint: confirmedEndpoint} : {}),
+      }, 'PUT');
+      setFormVersion(saved.version);
       setApiKey('');
-      await api('/integrations/ai/verify', {});
-    }, pt.aiSaved);
+      if (saved.verification_status === 'verified') {
+        setSavedWithoutVerification(false);
+        return pt.aiSettingsSaved;
+      }
+      setSavedWithoutVerification(true);
+      try {
+        await api('/integrations/ai/verify', {version: saved.version});
+        setSavedWithoutVerification(false);
+      } finally {
+        await client.invalidateQueries({queryKey: ['clinic', member.id, '/integrations']});
+      }
+      return pt.aiSaved;
+    }).then(message => { if (message) action.setNotice(message); });
+  }
+
+  const verify = () => void action.run(async () => {
+    await api('/integrations/ai/verify', {version: formVersion});
+    setSavedWithoutVerification(false);
+  }, pt.aiVerified);
+
+  function reloadForm() {
+    setProvider(meta.provider ?? 'openai'); setModel(meta.model ?? ''); setApiKey('');
+    setMonthly(String(perMonth >= 1 ? Math.floor(perMonth) : 500));
+    setPatient(String(perPatient >= 1 ? Math.floor(perPatient) : 5));
+    setAccepted(Boolean(meta.data_policy_reference && meta.contract_reference));
+    setPolicyRef(meta.data_policy_reference ?? ''); setContractRef(meta.contract_reference ?? '');
+    setEnabled(meta.enabled === 'true'); setSavedWithoutVerification(false); action.clearError();
+    setConfirmedEndpoint('');
+    setFormVersion(row.version);
   }
 
   return <section className="panel integration-panel" aria-labelledby="integration-ai">
     <div className="section-heading">
       <div className="integration-title"><span className="integration-icon" aria-hidden="true"><Icon name="settings" size={20}/></span>
         <div><h2 id="integration-ai">{pt.ai} <span className="optional-tag">{pt.optional}</span></h2><p className="muted">{pt.aiIntro}</p></div></div>
-      <span className={`badge ${meta.enabled === 'true' ? 'active' : 'inactive'}`}>{meta.enabled === 'true' ? pt.aiOn : pt.aiOff}</span>
+      <span className={`badge ${meta.enabled === 'true' && row.verification_status === 'verified' ? 'active' : 'inactive'}`}>{meta.enabled === 'true' && row.verification_status !== 'verified' ? pt.aiPendingVerification : meta.enabled === 'true' ? pt.aiOn : pt.aiOff}</span>
     </div>
     <Feedback action={action}/>
+    {changedElsewhere && <p className="note" role="alert">{pt.aiChangedElsewhere} <button type="button" className="secondary" disabled={action.busy} onClick={reloadForm}>{pt.aiReload}</button></p>}
+    {savedWithoutVerification && <p className="note" role="status">{pt.aiSavedUnverified}</p>}
     {!open ? <button className="secondary" onClick={() => {setOpen(true); setOpenedByUser(true);}}><Icon name="plus" size={16}/>{pt.configureAi}</button> :
       <form className="form-grid" onSubmit={save}>
         <Label text={pt.aiProvider}><select value={provider} onChange={event => {
           setProvider(event.target.value); setModel(''); setApiKey(''); setAccepted(false);
           setEnabled(false); setContractRef(''); setPolicyRef('');
         }}>{row.ai_providers.map(name => <option key={name} value={name}>{providerNames[name] ?? name}</option>)}</select></Label>
-        <Label text={pt.apiKey} hint={pt.apiKeyHint}><input autoFocus={openedByUser} type="password" autoComplete="new-password" maxLength={4096} required={!row.configured || meta.provider !== provider} placeholder={meta.provider === provider ? pt.keepCredential : ''} value={apiKey} onChange={event => setApiKey(event.target.value)}/></Label>
+        <Label text={pt.apiKey} hint={confirmEndpoint ? pt.aiEndpointChanged : pt.apiKeyHint}><input autoFocus={openedByUser} type="password" autoComplete="new-password" maxLength={4096} required={confirmEndpoint || !row.configured || meta.provider !== provider} placeholder={!confirmEndpoint && meta.provider === provider ? pt.keepCredential : ''} value={apiKey} onChange={event => setApiKey(event.target.value)}/></Label>
+        {confirmEndpoint && meta.current_endpoint && <label className="check wide">
+          <input type="checkbox" checked={confirmedEndpoint === meta.current_endpoint} onChange={event => {
+            setConfirmedEndpoint(event.target.checked ? meta.current_endpoint : '');
+            setAccepted(false); setEnabled(false); setPolicyRef(''); setContractRef('');
+          }}/>
+          <span>{pt.aiEndpointLabel} <code>{meta.current_endpoint}</code></span>
+        </label>}
         <Label text={pt.aiModel} hint={pt.aiModelHint}><input required maxLength={120} placeholder={pt.aiModelPlaceholder} value={model} onChange={event => setModel(event.target.value)}/></Label>
-        <Label text={pt.monthlyInterpretations} hint={pt.monthlyInterpretationsHint}><input type="number" inputMode="numeric" min={1} max={200000} required value={monthly} onChange={event => setMonthly(event.target.value)}/></Label>
+        <Label text={pt.monthlyInterpretations} hint={pt.monthlyInterpretationsHint}><input type="number" inputMode="numeric" min={1} max={MAX_MONTHLY_INTERPRETATIONS} required value={monthly} onChange={event => setMonthly(event.target.value)}/></Label>
         <Label text={pt.patientInterpretations} hint={pt.patientInterpretationsHint}><input type="number" inputMode="numeric" min={1} max={1000} required value={patient} onChange={event => setPatient(event.target.value)}/></Label>
         {invalidLimits && <p className="feedback error wide" role="alert">{pt.aiLimitsInvalid}</p>}
-        <label className="check wide"><input type="checkbox" checked={accepted} onChange={event => setAccepted(event.target.checked)}/><span>{pt.aiPolicyAccept}<small className="field-hint">{pt.aiPolicyAcceptHint}</small></span></label>
+        <label className="check wide"><input type="checkbox" checked={accepted} onChange={event => {setAccepted(event.target.checked); if (!event.target.checked) setEnabled(false);}}/><span>{pt.aiPolicyAccept}<small className="field-hint">{pt.aiPolicyAcceptHint}</small></span></label>
         {accepted && <details className="advanced wide"><summary>{pt.aiReferences}</summary>
           <div className="form-grid">
             <Label text={pt.dataPolicyReference}><input maxLength={254} placeholder={pt.optional} value={policyRef} onChange={event => setPolicyRef(event.target.value)}/></Label>
@@ -202,7 +256,8 @@ function AISetup({member, row}: {member: Membership; row: IntegrationState}) {
           </div>
         </details>}
         <label className="check wide"><input type="checkbox" checked={enabled} disabled={!accepted} onChange={event => setEnabled(event.target.checked)}/><span>{pt.aiEnable}</span></label>
-        <div className="form-actions wide"><button disabled={action.busy || invalidLimits}>{action.busy ? pt.loading : pt.saveAndVerify}</button></div>
+        {row.configured && row.verification_status !== 'verified' && unsavedCredentials && <p className="note wide">{pt.aiSaveBeforeVerify}</p>}
+        <div className="form-actions wide">{row.configured && !endpointChanged && row.verification_status !== 'verified' && <button type="button" className="secondary" disabled={action.busy || unsavedCredentials || changedElsewhere} onClick={verify}>{pt.verifyAgain}</button>}<button disabled={action.busy || invalidLimits || changedElsewhere || needsConfirmation}>{action.busy ? pt.loading : pt.saveAndVerify}</button></div>
       </form>}
   </section>;
 }
@@ -216,9 +271,9 @@ export function IntegrationPage({member}: {member: Membership}) {
   return <>
     <PageHeader title={pt.integrations} description={pt.integrationsDescription}/>
     <p className="note"><Icon name="lock" size={16}/><span>{pt.integrationHint}</span></p>
-    {result.isPending || queues.isPending ? <Loading/> : result.isError ? <Failure error={result.error}/> : <>
+    {result.isPending || queues.isPending ? <Loading/> : result.isError && !result.data ? <Failure error={result.error}/> : <>
       {whatsapp && <WhatsAppSetup key="whatsapp" member={member} row={whatsapp} queues={queues.data?.items ?? []}/>}
-      {ai && <AISetup key="ai" member={member} row={ai}/>}
+      {ai && <AISetup key={member.id} member={member} row={ai}/>}
     </>}
   </>;
 }

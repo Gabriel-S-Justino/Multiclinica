@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from backend.application import ai_quota
@@ -254,12 +254,22 @@ def test_webhook_auth_before_parse_routing_and_persistent_dedup(messaging):
 def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkeypatch, provider):
     p = messaging
     calls = []
-    original_post = httpx.Client.post
+    original_post = httpx.AsyncClient.post
 
-    def fake_post(self, url, **kwargs):
+    async def fake_post(self, url, **kwargs):
         if url != p.h.settings.ai_endpoints[provider] + "/chat/completions":
-            return original_post(self, url, **kwargs)
+            return await original_post(self, url, **kwargs)
         calls.append(kwargs["json"])
+        # The admin write takes this same lock, so it cannot commit a revocation
+        # between loading the configuration and starting this provider request.
+        with Session(p.h.runtime) as observer, observer.begin():
+            assert (
+                observer.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
+                    {"scope": f"clinic-schedule:{p.h.ids['tenant']}"},
+                )
+                is False
+            )
         if provider == "openai":
             assert kwargs["json"]["store"] is False
         else:
@@ -268,7 +278,7 @@ def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkey
             200,
             request=httpx.Request("POST", url),
             json={
-                "usage": {"total_tokens": 120},
+                "usage": {"total_tokens": 5000},
                 "choices": [
                     {
                         "message": {
@@ -279,7 +289,7 @@ def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkey
             },
         )
 
-    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     integration_id = uuid4()
     tenant_id = p.h.ids["tenant"]
     with Session(p.h.admin) as db, db.begin():
@@ -300,6 +310,8 @@ def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkey
                         {
                             "enabled": "true",
                             "provider": provider,
+                            "credential_endpoint": p.h.settings.ai_endpoints[provider],
+                            "approved_endpoint": p.h.settings.ai_endpoints[provider],
                             "model": "synthetic",
                             "api_key": uuid4().hex,
                             "data_policy_reference": "TEST",
@@ -313,6 +325,11 @@ def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkey
         )
     p.step("menu")
     assert p.step("tenho dor")[0] == "MENU"
+    assert p.step("quero marcar um horário")[0] == "MENU"
+    assert not calls
+    with Session(p.h.admin) as db, db.begin():
+        db.get(IntegrationConfig, integration_id).verified_version = 1
+    assert p.step("quero marcar com Mariana")[0] == "MENU"
     assert not calls
     assert p.step("quero marcar um horário")[0] == "SERVICE"
     assert len(calls) == 1
@@ -321,7 +338,7 @@ def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkey
     assert len(calls) == 1
     with Session(p.h.admin) as db:
         usage = db.scalar(select(AIUsage))
-        assert (usage.provider, usage.status, usage.used_tokens) == (provider, "complete", 120)
+        assert (usage.provider, usage.status, usage.used_tokens) == (provider, "complete", 5000)
         assert not db.scalar(select(func.count()).select_from(Appointment))
 
 
@@ -651,7 +668,7 @@ def test_unit_menu_is_bounded_and_paginated(messaging):
     assert len(p.context()[1]["options"]) == 8
 
 
-def test_ai_quota_charges_used_tokens_and_limits_conversations_per_month(messaging):
+def test_ai_quota_counts_attempts_and_limits_conversations_per_month(messaging):
     p = messaging
     tenant = p.h.ids["tenant"]
 
@@ -672,15 +689,11 @@ def test_ai_quota_charges_used_tokens_and_limits_conversations_per_month(messagi
         first = reserve("request-0001")
         assert first is not None
         ai_quota.settle(db, tenant, first, 100, succeeded=True)
-        # Concluída, a chamada conta só os 100 tokens usados, e não os 4096 reservados.
+        # O consumo real é registrado, mas cada tentativa conta como uma interpretação.
         second = reserve("request-0002")
         assert second is not None
         ai_quota.settle(db, tenant, second, 0, succeeded=False)
-        # Uma falha sem resposta do provedor não consome cota.
-        third = reserve("request-0003")
-        assert third is not None
-        # Com a terceira ainda em andamento (4096 reservados), a quarta passaria do limite.
-        assert reserve("request-0004") is None
+        assert reserve("request-0003") is None
 
 
 def test_unmatched_status_never_blocks_patient_messages(messaging):

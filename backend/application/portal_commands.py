@@ -230,6 +230,9 @@ class ReplyDraft(Versioned):
 
 
 class IntegrationDraft(Versioned):
+    confirmed_endpoint: str | None = Field(
+        default=None, max_length=2048, exclude_if=lambda value: value is None
+    )
     credentials: dict[str, SecretStr] = Field(
         # WhatsApp usa 7 campos e a IA usa 8 (chave, provedor, modelo, ativação, duas
         # referências e dois limites); o limite precisa comportar o maior conjunto.
@@ -237,6 +240,10 @@ class IntegrationDraft(Versioned):
         max_length=8,
         json_schema_extra={"writeOnly": True},
     )
+
+
+class IntegrationVerification(Command):
+    version: int | None = Field(default=None, ge=0)
 
 
 class ChannelProvisionDraft(Versioned):

@@ -1,9 +1,9 @@
 """Atomic token reservations. No prompts or model outputs are retained."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from backend.infrastructure.db import set_tenant
@@ -41,6 +41,17 @@ def reserve(
     if not isinstance(moment, datetime):
         raise RuntimeError("clock_unavailable")
     period = moment.strftime("%Y-%m")
+    # Reconcile interrupted workers under the same tenant lock used for reservations.
+    # Keep the request key, so a retry cannot issue the same provider call twice.
+    db.execute(
+        update(AIUsage)
+        .where(
+            AIUsage.tenant_id == tenant_id,
+            AIUsage.status == "reserved",
+            AIUsage.created_at < moment - timedelta(minutes=5),
+        )
+        .values(status="abandoned", used_tokens=0)
+    )
     existing = db.scalar(
         select(AIUsage).where(AIUsage.tenant_id == tenant_id, AIUsage.request_key == request_key)
     )
@@ -54,19 +65,17 @@ def reserve(
             raise ValueError("quota_idempotency_conflict")
         # A reserved/complete request must never authorize a second provider call.
         return None
-    # Reservas em andamento contam pelo valor reservado; chamadas concluídas ou com falha
-    # contam pelo que o provedor realmente usou (falhas sem resposta não consomem cota).
-    charged = func.coalesce(
-        func.sum(
-            case(
-                (AIUsage.status == "reserved", AIUsage.reserved_tokens),
-                else_=AIUsage.used_tokens,
-            )
-        ),
-        0,
-    )
+    # Every attempted interpretation consumes one reservation, regardless of actual
+    # token use. Abandoned reservations are released, while their keys remain unique.
+    charged = func.coalesce(func.sum(AIUsage.reserved_tokens), 0)
     total = (
-        db.scalar(select(charged).where(AIUsage.tenant_id == tenant_id, AIUsage.period == period))
+        db.scalar(
+            select(charged).where(
+                AIUsage.tenant_id == tenant_id,
+                AIUsage.period == period,
+                AIUsage.status != "abandoned",
+            )
+        )
         or 0
     )
     # O limite por conversa vale por contato e por mês, não para sempre.
@@ -76,6 +85,7 @@ def reserve(
                 AIUsage.tenant_id == tenant_id,
                 AIUsage.conversation_key == conversation_key,
                 AIUsage.period == period,
+                AIUsage.status != "abandoned",
             )
         )
         or 0
@@ -111,7 +121,7 @@ def settle(
         .where(AIUsage.tenant_id == tenant_id, AIUsage.id == reservation_id)
         .with_for_update()
     )
-    if not row or not 0 <= used_tokens <= row.reserved_tokens:
+    if not row or not 0 <= used_tokens <= 2**63 - 1:
         raise ValueError("invalid_usage")
     target = "complete" if succeeded else "failed"
     if row.status != "reserved":

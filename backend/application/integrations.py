@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -12,7 +13,7 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import func, select, text
 
-from backend.application.ai_boundary import Intent, IntentResult, SafeTurn
+from backend.application.ai_boundary import AIConfig, Intent, IntentResult, SafeTurn
 from backend.application.portal_access import PortalContext, PortalError
 from backend.application.portal_commands import (
     ChannelProvisionDraft,
@@ -53,7 +54,8 @@ PROVIDER_FIELDS = {
     },
 }
 AI_CREDENTIALS = {"api_key", "provider", "model"}
-AI_POLICY = {"data_policy_reference", "contract_reference", "monthly_tokens", "conversation_tokens"}
+AI_APPROVAL = {"data_policy_reference", "contract_reference"}
+AI_POLICY = AI_APPROVAL | {"monthly_tokens", "conversation_tokens"}
 SECRET_FIELDS = {"access_token", "app_secret", "api_key"}
 # O token de verificação do webhook é gerado pelo servidor e mostrado ao dono para ser
 # colado na Meta; não dá acesso a nada além do aperto de mão do webhook.
@@ -156,6 +158,18 @@ class Integrations:
             complete = all(values.get(key) for key in required)
             verified = bool(row and row.verified_version == row.version)
             metadata = {key: values[key] for key in METADATA_FIELDS[provider] if key in values}
+            if provider == "ai":
+                endpoint = self.ctx.settings.ai_endpoints.get(values.get("provider", ""))
+                bound = bool(endpoint and values.get("credential_endpoint") == endpoint)
+                verified = verified and bound
+                if row and values.get("api_key") and not bound:
+                    metadata["endpoint_changed"] = "true"
+                    if endpoint:
+                        metadata["current_endpoint"] = endpoint
+                if not bound or values.get("approved_endpoint") != endpoint:
+                    for key in AI_APPROVAL:
+                        metadata.pop(key, None)
+                    metadata["enabled"] = "false"
             # Etapas na ordem em que o dono as conclui; cada uma informa se já está pronta.
             steps: list[tuple[str, bool]] = [("fill_credentials", complete)]
             steps.append(("verify_credentials", verified))
@@ -179,8 +193,8 @@ class Integrations:
                 )
                 steps.append(("enable_delivery", bool(channel and channel.send_enabled)))
             else:
-                steps.append(("approve_data_policy", all(values.get(key) for key in AI_POLICY)))
-                steps.append(("enable_ai_adapter", values.get("enabled") == "true"))
+                steps.append(("approve_data_policy", all(metadata.get(key) for key in AI_POLICY)))
+                steps.append(("enable_ai_adapter", verified and metadata.get("enabled") == "true"))
             response.append(
                 {
                     "provider": provider,
@@ -266,6 +280,12 @@ class Integrations:
             raise PortalError("invalid_integration_fields", 422)
         for key, value in command.credentials.items():
             raw = value.get_secret_value()
+            if (
+                provider == "ai"
+                and key in {"data_policy_reference", "contract_reference"}
+                and raw == ""
+            ):
+                continue
             if not raw.strip() or len(raw) > 4096 or not raw.isprintable():
                 raise PortalError("invalid_integration_fields", 422)
             if key in SECRET_FIELDS and ((key != "api_key" and len(raw) < 12) or not raw.isascii()):
@@ -296,9 +316,42 @@ class Integrations:
             previous = {
                 key: value
                 for key, value in previous.items()
-                if key not in {"enabled", "data_policy_reference", "contract_reference", "model"}
+                if key
+                not in AI_APPROVAL
+                | {"enabled", "model", "approved_endpoint", "credential_endpoint"}
             }
         values = {**previous, **provided}
+        preserve_verification = False
+        if provider == "ai":
+            endpoint = self.ctx.settings.ai_endpoints.get(values.get("provider", ""))
+            if endpoint and previous.get("credential_endpoint") != endpoint:
+                same_provider = values.get("provider") == previous.get("provider")
+                if (
+                    same_provider
+                    and previous.get("api_key")
+                    and ("api_key" not in provided or command.confirmed_endpoint != endpoint)
+                ):
+                    raise PortalError("ai_endpoint_changed", 409)
+                for key in AI_APPROVAL | {"approved_endpoint", "enabled"}:
+                    if key not in provided:
+                        values.pop(key, None)
+            if endpoint and "api_key" in provided:
+                values["credential_endpoint"] = endpoint
+            if endpoint and all(provided.get(key) for key in AI_APPROVAL):
+                values["approved_endpoint"] = endpoint
+            # Empty references explicitly revoke prior approval; omitted fields remain unchanged.
+            for key in AI_APPROVAL:
+                if values.get(key) == "":
+                    values.pop(key)
+                    values.pop("approved_endpoint", None)
+                    values["enabled"] = "false"
+            preserve_verification = bool(
+                row
+                and row.verified_version == row.version
+                and endpoint
+                and previous.get("credential_endpoint") == endpoint
+                and all(values.get(key) == previous.get(key) for key in AI_CREDENTIALS)
+            )
         if provider == "whatsapp":
             # O dono não precisa escolher a versão da API nem inventar o token do webhook.
             values.setdefault("graph_version", DEFAULT_GRAPH_VERSION)
@@ -327,6 +380,8 @@ class Integrations:
             json.dumps(values, sort_keys=True),
         )
         row.version, row.updated_at = command.version + 1, moment
+        if preserve_verification:
+            row.verified_version = row.version
         self.ctx.audit("integration.credentials_rotated", row.id)
         return self.ctx.save(
             "integration.save",
@@ -335,7 +390,7 @@ class Integrations:
                 "provider": provider,
                 "configured": True,
                 "version": row.version,
-                "verification_status": "not_verified",
+                "verification_status": "verified" if preserve_verification else "not_verified",
             },
             provider,
         )
@@ -406,12 +461,21 @@ class Integrations:
         except ValueError:
             raise PortalError("provider_verification_failed", 409) from None
 
-    def verify(self, provider: str) -> dict[str, str]:
+    def verify(self, provider: str, *, expected_version: int | None = None) -> dict[str, str]:
         """Confere as credenciais no provedor e registra a verificação desta versão."""
         moment = self.ctx.validate(roles={"admin"}, recent=True)
         if provider not in PROVIDER_FIELDS:
             raise PortalError("invalid_integration_fields", 422)
-        row = self._config(provider)
+        row = self.db.scalar(
+            select(IntegrationConfig)
+            .where(
+                IntegrationConfig.tenant_id == self.ctx.tenant_id,
+                IntegrationConfig.provider == provider,
+            )
+            .with_for_update()
+        )
+        if provider == "ai" and (row is None or expected_version != row.version):
+            raise PortalError("version_conflict", 409)
         values = self._values(row, provider)
         required = AI_CREDENTIALS if provider == "ai" else PROVIDER_FIELDS[provider]
         if row is None or not all(values.get(key) for key in required):
@@ -441,16 +505,32 @@ class Integrations:
             if values["phone_number_id"] not in listed:
                 raise PortalError("phone_not_in_account", 409)
         else:
+            endpoint = self.ctx.settings.ai_endpoints[values["provider"]]
+            if values.get("credential_endpoint") != endpoint:
+                raise PortalError("ai_endpoint_changed", 409)
             adapter = ChatIntent(
                 values["model"],
                 values["api_key"],
-                self.ctx.settings.ai_endpoints[values["provider"]],
+                endpoint,
                 openai=values["provider"] == "openai",
             )
             try:
                 sample = SafeTurn("Voltar ao menu", "MENU", frozenset(Intent))
-                raw = adapter.interpret(sample, timeout_seconds=15, max_output_tokens=128)
-                IntentResult.model_validate_json(raw)
+                config = AIConfig()
+                timeout = config.timeout_seconds
+                started = time.monotonic()
+                raw = adapter.interpret(
+                    sample, timeout_seconds=timeout, max_output_tokens=config.max_output_tokens
+                )
+                if time.monotonic() - started > timeout:
+                    raise PortalError("provider_unavailable", 503)
+                result = IntentResult.model_validate_json(raw)
+                if (
+                    result.intent != Intent.MENU
+                    or result.confidence < 0.8
+                    or result.needs_clarification
+                ):
+                    raise ValueError("unexpected_test_intent")
             except httpx.TimeoutException as exc:
                 logging.getLogger(__name__).warning(
                     "AI verification timed out: provider=%s error_type=%s",
@@ -473,6 +553,10 @@ class Integrations:
                 )
                 if exc.response.status_code == 429 or exc.response.status_code >= 500:
                     raise PortalError("provider_unavailable", 503) from None
+                if exc.response.status_code in (401, 403):
+                    raise PortalError("ai_provider_access_denied", 409) from None
+                if exc.response.status_code == 404:
+                    raise PortalError("ai_model_unavailable", 409) from None
                 raise PortalError("provider_verification_failed", 409) from None
             except (KeyError, IndexError, TypeError, ValueError) as exc:
                 logging.getLogger(__name__).warning(
@@ -480,7 +564,7 @@ class Integrations:
                     values["provider"],
                     type(exc).__name__,
                 )
-                raise PortalError("provider_verification_failed", 409) from None
+                raise PortalError("ai_invalid_response", 409) from None
         row.verified_version, row.verified_at = row.version, moment
         self.ctx.audit(f"integration.{provider}_verified", row.id)
         return {"provider": provider, "status": "credentials_verified"}

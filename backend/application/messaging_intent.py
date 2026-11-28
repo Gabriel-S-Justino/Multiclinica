@@ -9,8 +9,8 @@ from backend.application.ai_boundary import (
     AIConfig,
     Intent,
     SafeTurn,
-    eligible_turn,
     interpret_safely,
+    provider_menu_text,
 )
 from backend.config import Settings
 from backend.infrastructure.chat_intent import ChatIntent
@@ -31,16 +31,19 @@ def menu_intent(
     event_key: str,
     message: str,
 ) -> Intent:
-    turn = SafeTurn(message, "MENU", ALLOWED_INTENTS)
-    if not eligible_turn(turn):
+    safe_text = provider_menu_text(SafeTurn(message, "MENU", ALLOWED_INTENTS))
+    if safe_text is None:
         return Intent.UNKNOWN
+    turn = SafeTurn(safe_text, "MENU", ALLOWED_INTENTS)
+    # process_one holds the same tenant schedule lock that integration writes take.
     row = db.scalar(
         select(IntegrationConfig).where(
             IntegrationConfig.tenant_id == tenant_id,
             IntegrationConfig.provider == "ai",
         )
     )
-    if row is None:
+    # Never send patient text with credentials that have not passed verification.
+    if row is None or row.verified_version != row.version:
         return Intent.UNKNOWN
     try:
         values = json.loads(
@@ -55,6 +58,11 @@ def menu_intent(
         )
         if values.get("enabled") != "true":
             return Intent.UNKNOWN
+        endpoint = settings.ai_endpoints.get(values["provider"])
+        if not endpoint or any(
+            values.get(field) != endpoint for field in ("credential_endpoint", "approved_endpoint")
+        ):
+            return Intent.UNKNOWN
         model = values["model"]
         config = AIConfig(
             enabled=True,
@@ -67,7 +75,7 @@ def menu_intent(
         provider = ChatIntent(
             model,
             values["api_key"],
-            settings.ai_endpoints[values["provider"]],
+            endpoint,
             openai=values["provider"] == "openai",
         )
         with transaction(engine) as usage:
@@ -90,7 +98,7 @@ def menu_intent(
                 usage,
                 tenant_id,
                 reservation,
-                min(provider.used_tokens, RESERVED_TOKENS),
+                provider.used_tokens,
                 succeeded=result.intent != Intent.UNKNOWN,
             )
         return result.intent

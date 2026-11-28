@@ -21,6 +21,7 @@ from backend.application.portal_commands import (
     ExceptionDraft,
     HandoffDraft,
     IntegrationDraft,
+    IntegrationVerification,
     InvitationDraft,
     MembershipDraft,
     PlatformInvitationDraft,
@@ -570,9 +571,12 @@ def register_portal_routes(
     @app.post("/v1/integrations/{provider}/verify")
     def verify_integration(
         provider: Literal["whatsapp", "ai"],
+        command: IntegrationVerification | None = None,
         ctx: PortalContext = Depends(context),
     ) -> dict[str, str]:
-        return Integrations(ctx).verify(provider)
+        return Integrations(ctx).verify(
+            provider, expected_version=command.version if command else None
+        )
 
     @app.get("/v1/audit", response_model=Page[AuditView])
     def audit(

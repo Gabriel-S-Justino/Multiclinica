@@ -1,0 +1,74 @@
+Multiclínica — correções no cadastro e no uso da IA
+28 de novembro de 2026
+
+1. Retirada do aceite e desligamento
+   O worker e a edição da configuração já compartilhavam o bloqueio
+   de agenda por clínica. O teste com PostgreSQL agora verifica que
+   uma segunda transação não consegue adquirir esse bloqueio durante
+   o envio ao provedor. Depois que a revogação é gravada, o worker lê
+   a nova configuração. Uma chamada já entregue ao provedor não pode
+   ser recolhida.
+
+2. Mudança de endereço do provedor
+   O endereço efetivo fica vinculado à chave e ao aceite. Um endereço
+   novo ou ainda não registrado exige confirmação explícita, cadastro
+   da chave, novo aceite para o atendimento e nova verificação.
+   Aplicação e worker conferem o destino antes de enviar dados.
+
+3. Texto encaminhado ao provedor
+   Só são encaminhadas mensagens compostas por palavras conhecidas do
+   menu, com normalização de caixa e remoção da pontuação. Mensagens
+   com termos desconhecidos seguem para o menu local. Essa escolha
+   reduz a exposição de dados, mas pode excluir pedidos legítimos
+   com vocabulário mais livre e não garante anonimização.
+
+4. Qualidade da verificação
+   A frase de teste precisa retornar a intenção menu, com pelo menos
+   80% de confiança e sem pedido de esclarecimento. Um teste cobre
+   a rejeição de uma resposta bem formada com intenção errada.
+
+5. Prazo da requisição
+   Cadastro e atendimento usam um prazo assíncrono de cinco segundos
+   para a chamada HTTP. O teste simula atividade periódica durante
+   uma resposta lenta e verifica o cancelamento. Uma operação externa
+   já recebida pode continuar no provedor.
+
+6. Continuidade após editar limites
+   Alterações que preservam provedor, endereço, chave e modelo mantêm
+   a verificação. O formulário confirma o salvamento sem exigir outra
+   chamada de teste.
+
+7. Consumo registrado
+   O banco guarda o valor informado pelo provedor, inclusive acima de
+   4.096 tokens. A cota continua contando interpretações. A migração
+   0015 amplia a coluna para bigint. Se houver downgrade, os valores
+   acima da reserva são limitados ao teto da versão anterior.
+
+8. Alerta de conflito na tela
+   O formulário avisa sobre uma versão mais recente recebida de outra
+   sessão. A versão anterior mantida no cache durante o próprio
+   salvamento não dispara o alerta.
+
+9. Teste do atendimento
+   O cenário que espera acesso à IA verifica explicitamente a versão
+   da configuração. O mesmo cenário cobre o bloqueio antes da
+   verificação, o filtro local e o registro de consumo de 5.000 tokens.
+
+10. PostgreSQL
+    As cotas foram exercitadas com o papel de runtime no PostgreSQL
+    18.6 temporário. O ciclo inclui atualização com dados existentes,
+    downgrade e nova atualização do esquema.
+
+Operação
+
+Configurações antigas sem endereço registrado ficam bloqueadas até o
+novo cadastro. A migração 0015 deve ser aplicada antes de iniciar o
+worker com o código atualizado. A mudança foi validada localmente
+com provedores simulados.
+
+Resultados da validação
+
+Backend: 200 testes passaram, incluindo integração com PostgreSQL.
+Frontend: 17 testes passaram. TypeScript e ESLint passaram.
+Mypy, lint e formatação de Python passaram. O ciclo de migração
+com dados existentes, reversão e nova atualização também passou.
