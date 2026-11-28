@@ -98,9 +98,7 @@ class AIUsage(ClinicRecord):
     __table_args__ = (
         UniqueConstraint("tenant_id", "id"),
         UniqueConstraint("tenant_id", "request_key"),
-        CheckConstraint(
-            "reserved_tokens > 0 AND used_tokens >= 0 AND used_tokens <= reserved_tokens"
-        ),
+        CheckConstraint("reserved_tokens > 0 AND used_tokens >= 0", name="ai_usage_token_bounds"),
     )
     request_key: Mapped[str] = mapped_column(String(128))
     conversation_key: Mapped[str] = mapped_column(String(64))
@@ -108,7 +106,7 @@ class AIUsage(ClinicRecord):
     provider: Mapped[str] = mapped_column(String(80))
     model: Mapped[str] = mapped_column(String(120))
     reserved_tokens: Mapped[int] = mapped_column()
-    used_tokens: Mapped[int] = mapped_column(default=0)
+    used_tokens: Mapped[int] = mapped_column(BigInteger, default=0)
     status: Mapped[str] = mapped_column(String(20), default="reserved")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

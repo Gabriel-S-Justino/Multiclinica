@@ -1,5 +1,6 @@
 """Synthetic regression tests for integration onboarding; no provider network calls."""
 
+import asyncio
 import secrets
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -11,10 +12,12 @@ from cryptography.fernet import Fernet
 from pydantic import SecretStr
 from sqlalchemy import Select
 
+from backend.application.ai_boundary import Intent, SafeTurn
 from backend.application.integrations import Integrations
 from backend.application.portal_access import PortalError
 from backend.application.portal_commands import IntegrationDraft
 from backend.config import Settings
+from backend.infrastructure.chat_intent import ChatIntent
 from backend.infrastructure.fields import unseal
 from backend.infrastructure.portal_models import IntegrationConfig, ServiceQueue
 
@@ -170,6 +173,110 @@ def test_metadata_update_preserves_existing_secrets():
     assert "synthetic-api-token-000000" not in str(exposed)
 
 
+def test_revoking_ai_policy_removes_references_and_disables_ai():
+    ctx = new_context()
+    service = Integrations(ctx)
+    initial = {
+        "provider": "openai",
+        "model": "model",
+        "api_key": secrets.token_hex(16),
+        "enabled": "true",
+        "data_policy_reference": "policy",
+        "contract_reference": "contract",
+        "monthly_tokens": "4096",
+        "conversation_tokens": "4096",
+    }
+    service.save(
+        "ai", IntegrationDraft(version=0, idempotency_key=str(uuid4()), credentials=initial)
+    )
+    service.save(
+        "ai",
+        IntegrationDraft(
+            version=1,
+            idempotency_key=str(uuid4()),
+            credentials={
+                "enabled": "false",
+                "data_policy_reference": "",
+                "contract_reference": "",
+            },
+        ),
+    )
+    item = next(item for item in service.list()["items"] if item["provider"] == "ai")
+    assert item["metadata"]["enabled"] == "false"
+    assert "data_policy_reference" not in item["metadata"]
+    assert "contract_reference" not in item["metadata"]
+    assert "approve_data_policy" in item["pending_steps"]
+
+
+@pytest.mark.parametrize("verified_version", [None, 1])
+def test_unverified_ai_never_reaches_provider(monkeypatch, verified_version):
+    from backend.application.messaging_intent import menu_intent
+
+    row = SimpleNamespace(version=2, verified_version=verified_version)
+    db = SimpleNamespace(scalar=lambda _query: row)
+    monkeypatch.setattr(
+        "backend.application.messaging_intent.unseal",
+        lambda *_args: pytest.fail("Unverified credentials must not be used"),
+    )
+    result = menu_intent(db, None, None, uuid4(), uuid4(), "event", "quero marcar")
+    assert result.value == "unknown"
+
+
+def test_ai_verification_rejects_a_different_saved_version(monkeypatch):
+    ctx = new_context()
+    ctx.validate = ctx.admin
+    service = Integrations(ctx)
+    key = secrets.token_hex(16)
+    for version, model in [(0, "model-a"), (1, "model-b")]:
+        service.save(
+            "ai",
+            IntegrationDraft(
+                version=version,
+                idempotency_key=str(uuid4()),
+                credentials={
+                    "provider": "openai",
+                    "model": model,
+                    "api_key": key,
+                },
+            ),
+        )
+    monkeypatch.setattr(
+        "backend.infrastructure.chat_intent.ChatIntent.interpret",
+        lambda *_args, **_kwargs: pytest.fail("must reject before contacting provider"),
+    )
+    with pytest.raises(PortalError) as error:
+        service.verify("ai", expected_version=1)
+    assert error.value.code == "version_conflict"
+
+
+def test_ai_verification_rejects_responses_slower_than_runtime(monkeypatch):
+    ctx = new_context()
+    ctx.validate = ctx.admin
+    service = Integrations(ctx)
+    service.save(
+        "ai",
+        IntegrationDraft(
+            version=0,
+            idempotency_key=str(uuid4()),
+            credentials={
+                "provider": "openai",
+                "model": "model",
+                "api_key": secrets.token_hex(16),
+            },
+        ),
+    )
+    clock = iter([0, 6])
+    monkeypatch.setattr("backend.application.integrations.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr(
+        "backend.infrastructure.chat_intent.ChatIntent.interpret",
+        lambda *_args, **_kwargs: '{"intent":"menu","confidence":1,"needs_clarification":false}',
+    )
+    with pytest.raises(PortalError) as error:
+        service.verify("ai", expected_version=1)
+    assert error.value.code == "provider_unavailable"
+    assert ctx.db.rows[0].verified_version is None
+
+
 def test_custom_provider_verifies_model_and_requires_own_key_on_switch(monkeypatch):
     ctx = new_context()
     ctx.validate = ctx.admin
@@ -194,7 +301,7 @@ def test_custom_provider_verifies_model_and_requires_own_key_on_switch(monkeypat
     assert new_key not in str(item)
     content = '{"intent":"menu","confidence":1,"needs_clarification":false}'
 
-    def respond(self, url, *, headers, json):
+    async def respond(self, url, *, headers, json):
         assert url == "https://gateway.example/v1/chat/completions"
         assert headers["Authorization"] == "Bearer " + new_key
         assert json["model"] in {"empresa/modelo:teste", "incompatible"}
@@ -205,13 +312,69 @@ def test_custom_provider_verifies_model_and_requires_own_key_on_switch(monkeypat
             json={"choices": [{"message": {"content": content}}], "usage": {"total_tokens": 42}},
         )
 
-    monkeypatch.setattr(httpx.Client, "post", respond)
-    assert service.verify("ai")["status"] == "credentials_verified"
-    save(2, model="incompatible")
-    content = "invalid"
+    monkeypatch.setattr(httpx.AsyncClient, "post", respond)
+    assert service.verify("ai", expected_version=2)["status"] == "credentials_verified"
+    assert save(2, monthly_tokens="8192")["verification_status"] == "verified"
+    assert ctx.db.rows[0].verified_version == 3
+    save(3, model="incompatible")
+    content = '{"intent":"book","confidence":0.01,"needs_clarification":true}'
     with pytest.raises(PortalError):
-        service.verify("ai")
+        service.verify("ai", expected_version=4)
     assert ctx.db.rows[0].verified_version != ctx.db.rows[0].version
+
+
+def test_changed_endpoint_requires_fresh_key_and_explicit_confirmation(monkeypatch):
+    ctx = new_context()
+    ctx.validate = ctx.admin
+    ctx.settings.ai_extra_endpoints = {"clinic": "https://original.invalid/v1"}
+    service = Integrations(ctx)
+
+    def save(version, *, confirmation=None, key="test-key"):
+        return service.save(
+            "ai",
+            IntegrationDraft(
+                version=version,
+                idempotency_key=str(uuid4()),
+                confirmed_endpoint=confirmation,
+                credentials={"provider": "clinic", "model": "model", "api_key": key},
+            ),
+        )
+
+    save(0)
+    destination = "https://replacement.invalid/v1"
+    ctx.settings.ai_extra_endpoints = {"clinic": destination}
+    monkeypatch.setattr(ChatIntent, "interpret", lambda *_a, **_kw: pytest.fail("unexpected call"))
+    with pytest.raises(PortalError, match="ai_endpoint_changed"):
+        service.verify("ai", expected_version=1)
+    with pytest.raises(PortalError, match="ai_endpoint_changed"):
+        save(1, confirmation="https://original.invalid/v1")
+    item = next(item for item in service.list()["items"] if item["provider"] == "ai")
+    assert item["metadata"]["current_endpoint"] == destination
+    assert item["metadata"]["enabled"] == "false"
+    assert save(1, confirmation=destination, key="replacement-test-key")["version"] == 2
+
+
+def test_adapter_cancels_a_slow_response_even_with_regular_progress(monkeypatch):
+    cancelled = False
+
+    async def post(*_args, **_kwargs):
+        nonlocal cancelled
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    adapter = ChatIntent("model", "test-key", "https://test.invalid/v1", openai=False)
+    with pytest.raises(httpx.ReadTimeout):
+        adapter.interpret(
+            SafeTurn("Voltar ao menu", "MENU", frozenset(Intent)),
+            timeout_seconds=0.05,
+            max_output_tokens=128,
+        )
+    assert cancelled
 
 
 @pytest.mark.parametrize(
@@ -240,7 +403,7 @@ def test_ai_verification_classifies_failures(monkeypatch, caplog, failure, expec
     )
 
     def fail(self, turn, *, timeout_seconds, max_output_tokens):
-        assert timeout_seconds == 15
+        assert timeout_seconds == 5
         assert max_output_tokens == 128
         request = httpx.Request("POST", self.url)
         if failure == "timeout":
@@ -252,13 +415,18 @@ def test_ai_verification_classifies_failures(monkeypatch, caplog, failure, expec
 
     monkeypatch.setattr("backend.infrastructure.chat_intent.ChatIntent.interpret", fail)
     with pytest.raises(PortalError) as caught:
-        service.verify("ai")
+        service.verify("ai", expected_version=1)
     assert caught.value.status == expected_status
     assert key not in caplog.text
     assert "AI verification" in caplog.text
-    expected_code = (
-        "provider_unavailable" if expected_status == 503 else "provider_verification_failed"
-    )
+    expected_code = {
+        "timeout": "provider_unavailable",
+        "connection": "provider_unavailable",
+        429: "provider_unavailable",
+        503: "provider_unavailable",
+        401: "ai_provider_access_denied",
+        404: "ai_model_unavailable",
+    }[failure]
     assert caught.value.code == expected_code
     item = next(item for item in service.list()["items"] if item["provider"] == "ai")
     assert item["verification_status"] == "not_verified"
