@@ -21,3 +21,9 @@ Homologue com frases fictícias que representem cada intenção, entradas bloque
 [OpenAI Docs: Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [Controles de dados da API](https://developers.openai.com/api/docs/guides/your-data) · [Compatibilidade do Claude](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk) · [Compatibilidade do Gemini](https://ai.google.dev/gemini-api/docs/openai) · [API do OpenRouter](https://openrouter.ai/docs/api/reference/overview)
 
 Uma configuração antiga sem endereço registrado requer confirmação do destino, chave e novo aceite antes de voltar a processar mensagens. Isso também se aplica quando o endereço de um provedor personalizado muda. Alterar apenas os limites mantém a verificação. Uma chamada já entregue ao provedor não pode ser recolhida ao desligar a IA.
+
+Falhas de acesso ou de modelo pausam as chamadas automáticas daquela versão
+por cinco minutos. Três falhas consecutivas do provedor pausam as chamadas por
+um minuto. Durante a pausa o menu local continua disponível e novas tentativas
+não reservam cota. O painel mostra o motivo da falha recente. Uma nova
+verificação que confirma a recusa da chave invalida a verificação salva.

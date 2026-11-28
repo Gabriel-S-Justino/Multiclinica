@@ -1118,9 +1118,9 @@ def test_owner_connects_whatsapp_end_to_end_from_portal(portal, monkeypatch):
     # O número só é vinculado depois da verificação na Meta.
     p.call("POST", "/v1/integrations/whatsapp/channel", p.command(version=1), expected=409)
     owned["numbers"] = ["999"]
-    p.call("POST", "/v1/integrations/whatsapp/verify", {}, expected=409)
+    p.call("POST", "/v1/integrations/whatsapp/verify", {"version": 1}, expected=409)
     owned["numbers"] = ["100"]
-    p.call("POST", "/v1/integrations/whatsapp/verify", {}, expected=200)
+    p.call("POST", "/v1/integrations/whatsapp/verify", {"version": 1}, expected=200)
     assert whatsapp()["verification_status"] == "verified"
     channel = p.call(
         "POST", "/v1/integrations/whatsapp/channel", p.command(version=1), expected=200
@@ -1142,5 +1142,63 @@ def test_owner_connects_whatsapp_end_to_end_from_portal(portal, monkeypatch):
     assert state["health"]["webhook_verified_at"] is not None
     p.call("POST", "/v1/integrations/whatsapp/delivery", p.command(enabled=False), expected=200)
     assert not whatsapp()["send_enabled"]
+    p.call(
+        "PUT",
+        "/v1/integrations/whatsapp",
+        p.command(version=1, credentials={"graph_version": "v24.0"}),
+        expected=200,
+    )
+    assert whatsapp()["health"]["webhook_verified_at"] is None
+    p.call("POST", "/v1/integrations/whatsapp/verify", {"version": 1}, expected=409)
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx.Client, "get", fake_get)
+        p.call("POST", "/v1/integrations/whatsapp/verify", {"version": 2}, expected=200)
+    p.call("POST", "/v1/integrations/whatsapp/delivery", p.command(enabled=True), expected=409)
+    handshake = p.client.get(
+        f"/v1/webhooks/whatsapp/{channel['channel_id']}",
+        params={"hub.mode": "subscribe", "hub.verify_token": token, "hub.challenge": "12345"},
+    )
+    assert handshake.status_code == 200
+    p.call("POST", "/v1/integrations/whatsapp/delivery", p.command(enabled=True), expected=200)
+    from backend.infrastructure.messaging_models import MessagingChannel
+
+    with Session(p.h.admin) as db:
+        assert db.get(MessagingChannel, UUID(channel["channel_id"])).graph_version == "v24.0"
     p.login("reception")
     p.call("POST", "/v1/integrations/whatsapp/delivery", p.command(enabled=True), expected=403)
+
+
+def test_ai_reverification_denial_commits_invalidated_status(portal, monkeypatch):
+    import httpx
+
+    from backend.infrastructure.chat_intent import ChatIntent
+
+    p = portal
+    p.login()
+    p.call(
+        "PUT",
+        "/v1/integrations/ai",
+        p.command(
+            version=0,
+            credentials={"provider": "openai", "api_key": uuid4().hex, "model": "synthetic"},
+        ),
+        expected=200,
+    )
+    request = httpx.Request("POST", "https://example.invalid")
+
+    def rejected(*_args, **_kwargs):
+        raise httpx.HTTPStatusError("synthetic", request=request, response=httpx.Response(401))
+
+    monkeypatch.setattr(
+        ChatIntent,
+        "interpret",
+        lambda *_a, **_kw: '{"intent":"menu","confidence":1,"needs_clarification":false}',
+    )
+    p.call("POST", "/v1/integrations/ai/verify", {"version": 1}, expected=200)
+    monkeypatch.setattr(ChatIntent, "interpret", rejected)
+    p.call("POST", "/v1/integrations/ai/verify", {"version": 1}, expected=409)
+    items = p.call("GET", "/v1/integrations", expected=200).json()["items"]
+    assert (
+        next(item for item in items if item["provider"] == "ai")["verification_status"]
+        == "not_verified"
+    )

@@ -98,3 +98,22 @@ def test_low_token_calls_still_obey_interpretation_limit(foundation):
             assert item is not None
             settle(db, ids["tenant"], item, 500, succeeded=True)
         assert reserve(db, ids["tenant"], uuid4().hex, "contact", **args) is None
+
+
+def test_provider_cooldown_does_not_reserve_more_attempts(foundation):
+    _, _, ids, _, client = foundation
+    tenant = ids["tenant"]
+    args = dict(
+        provider="synthetic",
+        model="fixture",
+        tokens=4096,
+        monthly_limit=40960,
+        conversation_limit=40960,
+    )
+    with Session(client.app.state.engine) as db, db.begin():
+        for _ in range(3):
+            item = reserve(db, tenant, uuid4().hex, "contact", config_version=1, **args)
+            assert item is not None
+            settle(db, tenant, item, 0, succeeded=False, provider_error="timeout")
+        assert reserve(db, tenant, uuid4().hex, "contact", config_version=1, **args) is None
+        assert reserve(db, tenant, uuid4().hex, "contact", config_version=2, **args) is not None

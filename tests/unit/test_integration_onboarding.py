@@ -430,3 +430,35 @@ def test_ai_verification_classifies_failures(monkeypatch, caplog, failure, expec
     assert caught.value.code == expected_code
     item = next(item for item in service.list()["items"] if item["provider"] == "ai")
     assert item["verification_status"] == "not_verified"
+
+
+def test_deadline_does_not_wait_for_blocking_resolver(monkeypatch):
+    import threading
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocking_dns(*_args):
+        started.set()
+        release.wait(timeout=2)
+        raise OSError("synthetic")
+
+    async def post(*_args, **_kwargs):
+        await asyncio.get_running_loop().getaddrinfo("synthetic.invalid", 443)
+
+    monkeypatch.setattr("backend.infrastructure.http_deadline.socket.getaddrinfo", blocking_dns)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    adapter = ChatIntent("model", "fixture", "https://test.invalid/v1", openai=False)
+    from time import monotonic
+
+    before = monotonic()
+    try:
+        with pytest.raises(httpx.ReadTimeout):
+            adapter.interpret(
+                SafeTurn("menu", "MENU", frozenset(Intent)),
+                timeout_seconds=0.15,
+                max_output_tokens=128,
+            )
+        assert started.is_set() and monotonic() - before < 1
+    finally:
+        release.set()

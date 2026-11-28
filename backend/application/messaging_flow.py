@@ -98,7 +98,7 @@ class Flow:
         self.state.version += 1
         self.session.last_processed_at = self.now
 
-    def say(self, text: str) -> None:
+    def say(self, text: str, *, consent_ack: bool = False) -> None:
         message_id = uuid4()
         self.db.add(
             Message(
@@ -120,6 +120,7 @@ class Flow:
                 message_id=message_id,
                 session_id=self.session.id,
                 available_at=self.now,
+                consent_ack=consent_ack,
             )
         )
 
@@ -413,15 +414,19 @@ class Flow:
             self.data = {}
             if self.state.state != "HUMAN_HANDOFF":
                 self.state.state = "DONE"
-                self.say("Preferência registrada. Para iniciar novo atendimento, envie retomar.")
-            return
-        if self.state.state == "HUMAN_HANDOFF":
+                self.say(
+                    "Preferência registrada. Para iniciar novo atendimento, envie retomar.",
+                    consent_ack=True,
+                )
             return
         if self.session.opted_out:
             if command != "retomar":
                 return
             self.session.opted_out = False
-            self.menu()
+            if self.state.state != "HUMAN_HANDOFF":
+                self.menu()
+            return
+        if self.state.state == "HUMAN_HANDOFF":
             return
         if (
             self.session.last_processed_at

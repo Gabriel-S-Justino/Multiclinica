@@ -3642,6 +3642,16 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntegrationVerification"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -3664,23 +3674,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
-              }
-            }
-          }
-        },
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/IntegrationVerification"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Command"
               }
             }
           }
@@ -6143,6 +6136,32 @@
             ],
             "title": "Webhook Verified At"
           },
+          "dead_inbound": {
+            "type": "integer",
+            "title": "Dead Inbound"
+          },
+          "oldest_pending_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Pending Seconds"
+          },
+          "last_processed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Processed At"
+          },
           "failed_deliveries": {
             "type": "integer",
             "title": "Failed Deliveries"
@@ -6159,6 +6178,9 @@
           "worker_seen_at",
           "last_event_at",
           "webhook_verified_at",
+          "dead_inbound",
+          "oldest_pending_seconds",
+          "last_processed_at",
           "failed_deliveries",
           "credentials_rejected"
         ],
@@ -7787,20 +7809,16 @@
       "IntegrationVerification": {
         "properties": {
           "version": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0.0
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "integer",
+            "minimum": 0.0,
             "title": "Version"
           }
         },
         "additionalProperties": false,
         "type": "object",
+        "required": [
+          "version"
+        ],
         "title": "IntegrationVerification"
       }
     }

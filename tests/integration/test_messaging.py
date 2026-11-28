@@ -367,6 +367,8 @@ def test_worker_discovers_channels_and_delivery_requires_matching_configuration(
             "whatsapp",
             json.dumps(values),
         )
+        row.verified_version = row.version
+        channel.webhook_verified_at = datetime.now(UTC)
         db.flush()
         set_delivery(db, p.h.settings, p.channel_id, True)
         assert channel.send_enabled and channel.graph_version == "v25.0"
@@ -740,8 +742,10 @@ def test_worker_heartbeat_and_expired_credential_cleanup(messaging):
         assert db.scalar(select(func.count()).select_from(WorkerHeartbeat)) == 1
 
 
-@pytest.mark.parametrize("mode", ["template", "text", "no_consent", "revoked", "superseded"])
-def test_staff_reschedule_notice(messaging, mode):
+@pytest.mark.parametrize(
+    "mode", ["template", "text", "no_consent", "revoked", "superseded", "revoked_after_claim"]
+)
+def test_staff_reschedule_notice(messaging, mode, monkeypatch):
     from zoneinfo import ZoneInfo
 
     from backend.infrastructure.models import Professional
@@ -762,7 +766,8 @@ def test_staff_reschedule_notice(messaging, mode):
         contact_id=h.ids["contact"],
         version=0,
         hold_id=UUID(hold["hold_id"]),
-        whatsapp_notice_authorized=mode in {"template", "revoked", "superseded"},
+        whatsapp_notice_authorized=mode
+        in {"template", "revoked", "superseded", "revoked_after_claim"},
     )
     result = h.run("reschedule", command)
     assert h.run("reschedule", command) == result
@@ -801,6 +806,25 @@ def test_staff_reschedule_notice(messaging, mode):
             ),
         )
 
+    if mode == "revoked_after_claim":
+        from backend.application import messaging_worker
+
+        lock = messaging_worker.lock_channel
+        calls = 0
+
+        def lock_with_concurrent_change(db, channel_id):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                with Session(h.admin) as admin, admin.begin():
+                    admin.execute(
+                        text("SELECT public.lock_schedule(:tenant)"), {"tenant": h.ids["tenant"]}
+                    )
+                    admin.scalar(select(ContactPatientLink)).revoked = True
+            return lock(db, channel_id)
+
+        monkeypatch.setattr(messaging_worker, "lock_channel", lock_with_concurrent_change)
+
     class Capture:
         def send_text(self, destination, text):
             assert mode == "text" and destination == "+15550000000"
@@ -819,3 +843,110 @@ def test_staff_reschedule_notice(messaging, mode):
         assert db.get(Message, msg_id).delivery_status == (
             "sent" if mode in {"template", "text"} else "blocked"
         )
+
+
+def test_pause_after_read_prevents_dispatch(messaging, monkeypatch):
+    from backend.application import messaging_worker
+
+    p = messaging
+    p.step("menu")
+    with Session(p.h.admin) as db, db.begin():
+        db.get(MessagingChannel, p.channel_id).send_enabled = True
+    read_channel = messaging_worker.channel_for
+
+    def read_then_pause(db, channel_id):
+        old = read_channel(db, channel_id)
+        with Session(p.h.admin) as admin, admin.begin():
+            admin.execute(
+                text("SELECT public.lock_schedule(:tenant)"), {"tenant": p.h.ids["tenant"]}
+            )
+            admin.get(MessagingChannel, channel_id).send_enabled = False
+        return old
+
+    monkeypatch.setattr(messaging_worker, "channel_for", read_then_pause)
+    provider = FakeProvider()
+    assert not send_one(p.h.runtime, p.h.settings, p.channel_id, provider)
+    assert provider.calls == 0
+
+
+def test_out_of_order_consent_blocks_messages_but_delivers_ack(messaging):
+    p = messaging
+    ts = int(datetime.now(UTC).timestamp())
+    p.step("menu", timestamp=ts)
+    p.step("parar", timestamp=ts - 1)
+    with Session(p.h.admin) as db, db.begin():
+        assert db.scalar(select(MessagingSession)).opted_out
+        db.get(MessagingChannel, p.channel_id).send_enabled = True
+    provider = FakeProvider()
+    assert send_one(p.h.runtime, p.h.settings, p.channel_id, provider)
+    assert send_one(p.h.runtime, p.h.settings, p.channel_id, provider)
+    assert provider.calls == 1
+    with Session(p.h.admin) as db:
+        assert {row.consent_ack: row.status for row in db.scalars(select(Dispatch))} == {
+            False: "blocked",
+            True: "sent",
+        }
+    p.step("retomar", timestamp=ts + 1)
+    p.step("parar", timestamp=ts)
+    with Session(p.h.admin) as db:
+        assert not db.scalar(select(MessagingSession)).opted_out
+
+
+def test_mixed_signed_webhook_preserves_valid_message(messaging):
+    p = messaging
+    envelope = p.envelope()
+    messages = envelope["entry"][0]["changes"][0]["value"]["messages"]
+    messages.append({**messages[0], "id": "invalid-fixture", "from": ""})
+    assert p.post(envelope).status_code == 200
+    with Session(p.h.admin) as db:
+        assert db.scalar(select(func.count()).select_from(InboundJob)) == 1
+    assert process_one(p.h.runtime, p.h.settings, p.channel_id)
+
+
+def test_delayed_job_only_blocks_its_own_contact(messaging):
+    p = messaging
+    assert p.post(p.envelope(event_id="blocked-first")).status_code == 200
+    assert p.post(p.envelope(event_id="blocked-second")).status_code == 200
+    other = p.envelope(event_id="other-contact")
+    other["entry"][0]["changes"][0]["value"]["messages"][0]["from"] = "15550000001"
+    assert p.post(other).status_code == 200
+    with Session(p.h.admin) as db, db.begin():
+        job = db.scalar(select(InboundJob).where(InboundJob.event_key == "message:blocked-first"))
+        job.available_at = datetime.now(UTC) + timedelta(minutes=1)
+    assert process_one(p.h.runtime, p.h.settings, p.channel_id)
+    with Session(p.h.admin) as db:
+        assert {job.event_key: job.status for job in db.scalars(select(InboundJob))} == {
+            "message:blocked-first": "pending",
+            "message:blocked-second": "pending",
+            "message:other-contact": "done",
+        }
+
+
+def test_callback_reconciles_missing_provider_id_without_resending(messaging):
+    p = messaging
+    p.step("menu")
+    with Session(p.h.admin) as db, db.begin():
+        db.get(MessagingChannel, p.channel_id).send_enabled = True
+    provider = FakeProvider(ProviderFailure("delivery_unknown", ambiguous=True))
+    assert send_one(p.h.runtime, p.h.settings, p.channel_id, provider)
+    with Session(p.h.admin) as db:
+        delivery = db.scalar(select(Dispatch))
+        assert delivery.status == "unknown" and delivery.provider_id is None
+        dispatch_id = str(delivery.id)
+    payload = p.envelope()
+    value = payload["entry"][0]["changes"][0]["value"]
+    value.pop("messages")
+    value["statuses"] = [
+        {
+            "id": "wamid-confirmed",
+            "status": "delivered",
+            "biz_opaque_callback_data": dispatch_id,
+        }
+    ]
+    assert p.post(payload).status_code == 200
+    assert process_one(p.h.runtime, p.h.settings, p.channel_id)
+    with Session(p.h.admin) as db:
+        delivery = db.scalar(select(Dispatch))
+        assert (delivery.status, delivery.provider_id) == ("delivered", "wamid-confirmed")
+    assert not send_one(p.h.runtime, p.h.settings, p.channel_id, provider)
+    assert provider.calls == 1

@@ -27,7 +27,7 @@ from backend.infrastructure.messaging_models import (
     MessagingSession,
 )
 from backend.infrastructure.models import Tenant
-from backend.infrastructure.portal_models import ServiceQueue
+from backend.infrastructure.portal_models import IntegrationConfig, ServiceQueue
 
 
 def active_channels(engine: Engine) -> list[UUID]:
@@ -100,6 +100,12 @@ def set_delivery(db: Session, settings: Settings, channel_id: UUID, enabled: boo
     if enabled:
         tenant = db.get(Tenant, channel.tenant_id)
         queue = db.get(ServiceQueue, channel.default_queue_id)
+        config = db.scalar(
+            select(IntegrationConfig).where(
+                IntegrationConfig.tenant_id == channel.tenant_id,
+                IntegrationConfig.provider == "whatsapp",
+            )
+        )
         values = credentials(db, settings, channel)
         if (
             not channel.active
@@ -107,6 +113,9 @@ def set_delivery(db: Session, settings: Settings, channel_id: UUID, enabled: boo
             or not tenant.active
             or not queue
             or not queue.active
+            or not config
+            or config.verified_version != config.version
+            or not (channel.webhook_verified_at or channel.last_event_at)
             or not all(values.get(name) for name in ("access_token", "app_secret", "verify_token"))
             or values.get("phone_number_id") != channel.phone_number_id
             or values.get("account_id") != channel.account_id

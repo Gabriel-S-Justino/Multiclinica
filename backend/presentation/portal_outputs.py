@@ -99,6 +99,9 @@ class IntegrationHealth(View):
     worker_seen_at: str | None
     last_event_at: str | None
     webhook_verified_at: str | None
+    dead_inbound: int
+    oldest_pending_seconds: int | None
+    last_processed_at: str | None
     failed_deliveries: int
     credentials_rejected: bool
 

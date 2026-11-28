@@ -89,6 +89,7 @@ def menu_intent(
                 tokens=RESERVED_TOKENS,
                 monthly_limit=int(values["monthly_tokens"]),
                 conversation_limit=int(values["conversation_tokens"]),
+                config_version=row.version,
             )
         if reservation is None:
             return Intent.UNKNOWN
@@ -100,6 +101,7 @@ def menu_intent(
                 reservation,
                 provider.used_tokens,
                 succeeded=result.intent != Intent.UNKNOWN,
+                provider_error=provider.failure_code,
             )
         return result.intent
     except Exception:
