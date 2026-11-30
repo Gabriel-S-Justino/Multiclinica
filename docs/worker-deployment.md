@@ -11,6 +11,12 @@ O portal e a API rodam na Vercel. O processador de mensagens do WhatsApp roda à
 
 O processador não abre porta HTTP e não precisa de domínio.
 
+## Serviço de produção
+
+O worker de produção fica na Railway, no projeto `multiclinica-worker`, serviço `processador-whatsapp`, ambiente `production`. [Abrir o serviço](https://railway.com/project/a422ffda-c129-4874-9452-b568b13b2c8e/service/4896d9a7-af01-4eb1-8533-a9f5c91ab198)
+
+Em 30 de novembro de 2026, foi publicado o commit `6c68084` da branch `main`, usando `Dockerfile.worker` e uma réplica. A inicialização e o heartbeat no banco foram conferidos. [Relatório da revisão de IA e WhatsApp](reports/revisao-ia-whatsapp-2026-11-30.md)
+
 ## Configuração
 
 Use os mesmos valores de produção da Vercel. Os quatro primeiros precisam ser idênticos aos do portal, senão o processador não consegue ler as credenciais cifradas.
@@ -60,4 +66,6 @@ Aplique as migrações do banco antes de atualizar o processador, como já é fe
 
 ## Publicar os avisos de remarcação
 
-Aplique a migração Alembic 0014 antes de atualizar a API e o worker para a versão com avisos. No processo de atualização, evite que um worker da versão anterior processe mensagens da nova versão. Confirme a aprovação do modelo na conta WhatsApp Business da clínica e faça um teste acompanhado. [Modelo e procedimento de homologação](whatsapp-provider-setup.md#avisos-de-remarcação-fora-da-janela-de-atendimento)
+A migração Alembic 0014 introduz os avisos. Para publicar a versão atual, aplique as migrações até o head correspondente ao código, que está em `0016` no commit `6c68084`. O banco de produção já estava nessa revisão na conferência de 30 de novembro de 2026.
+
+No processo de atualização, evite que um worker da versão anterior processe mensagens da nova versão. Confirme a aprovação do modelo na conta WhatsApp Business da clínica e faça um teste acompanhado. [Modelo e procedimento de homologação](whatsapp-provider-setup.md#avisos-de-remarcação-fora-da-janela-de-atendimento)
