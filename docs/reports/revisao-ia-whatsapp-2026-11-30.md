@@ -2,6 +2,8 @@
 
 Revisão de 30 de novembro de 2026, sobre o commit `6c680843aee78611c446c6549fa5c688742c77e5` da branch `main`.
 
+As correções posteriores estão descritas no [relatório de correções](correcoes-ia-whatsapp-2026-11-30.md). Os achados abaixo registram a situação da versão revisada.
+
 ## Resultado da ativação em produção
 
 | Componente | Antes da intervenção | Resultado conferido |

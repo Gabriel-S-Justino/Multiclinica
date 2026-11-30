@@ -1,6 +1,7 @@
 """Synthetic regression tests for integration onboarding; no provider network calls."""
 
 import asyncio
+import json
 import secrets
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -301,18 +302,19 @@ def test_custom_provider_verifies_model_and_requires_own_key_on_switch(monkeypat
     assert new_key not in str(item)
     content = '{"intent":"menu","confidence":1,"needs_clarification":false}'
 
-    async def respond(self, url, *, headers, json):
+    async def respond(self, request, **kwargs):
+        url, headers, body = str(request.url), request.headers, json.loads(request.content)
         assert url == "https://gateway.example/v1/chat/completions"
         assert headers["Authorization"] == "Bearer " + new_key
-        assert json["model"] in {"empresa/modelo:teste", "incompatible"}
-        assert json["messages"][-1]["content"] == "Voltar ao menu"
+        assert body["model"] in {"empresa/modelo:teste", "incompatible"}
+        assert body["messages"][-1]["content"] == "Voltar ao menu"
         return httpx.Response(
             200,
             request=httpx.Request("POST", url),
             json={"choices": [{"message": {"content": content}}], "usage": {"total_tokens": 42}},
         )
 
-    monkeypatch.setattr(httpx.AsyncClient, "post", respond)
+    monkeypatch.setattr(httpx.AsyncClient, "send", respond)
     assert service.verify("ai", expected_version=2)["status"] == "credentials_verified"
     assert save(2, monthly_tokens="8192")["verification_status"] == "verified"
     assert ctx.db.rows[0].verified_version == 3
@@ -366,7 +368,7 @@ def test_adapter_cancels_a_slow_response_even_with_regular_progress(monkeypatch)
             cancelled = True
             raise
 
-    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "send", post)
     adapter = ChatIntent("model", "test-key", "https://test.invalid/v1", openai=False)
     with pytest.raises(httpx.ReadTimeout):
         adapter.interpret(
@@ -447,7 +449,7 @@ def test_deadline_does_not_wait_for_blocking_resolver(monkeypatch):
         await asyncio.get_running_loop().getaddrinfo("synthetic.invalid", 443)
 
     monkeypatch.setattr("backend.infrastructure.http_deadline.socket.getaddrinfo", blocking_dns)
-    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "send", post)
     adapter = ChatIntent("model", "fixture", "https://test.invalid/v1", openai=False)
     from time import monotonic
 
@@ -462,3 +464,140 @@ def test_deadline_does_not_wait_for_blocking_resolver(monkeypatch):
         assert started.is_set() and monotonic() - before < 1
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("broken_cursor", [None, "first"])
+def test_whatsapp_pagination_rejects_missing_or_repeated_cursor(monkeypatch, broken_cursor):
+    service = Integrations(new_context())
+    pages = iter(
+        [
+            {"id": "100"},
+            {
+                "data": [],
+                "paging": {"next": "https://foreign.invalid", "cursors": {"after": "first"}},
+            },
+            {
+                "data": [],
+                "paging": {"next": "https://foreign.invalid", "cursors": {"after": broken_cursor}},
+            },
+        ]
+    )
+    monkeypatch.setattr(service, "_get", lambda *_a, **_kw: next(pages))
+    with pytest.raises(PortalError, match="provider_verification_failed"):
+        service._verify_phone(
+            {
+                "graph_version": "v25.0",
+                "phone_number_id": "100",
+                "account_id": "200",
+                "access_token": "fixture",
+                "app_secret": "fixture",
+            }
+        )
+
+
+def test_whatsapp_number_on_later_page_uses_fixed_graph_host(monkeypatch):
+    service = Integrations(new_context())
+    calls = []
+
+    def get(url, headers, params, **kwargs):
+        calls.append((url, dict(params)))
+        if not url.endswith("/phone_numbers"):
+            return {"id": "100"}
+        if params.get("after") == "page-two":
+            return {"data": [{"id": "100"}]}
+        return {
+            "data": [{"id": "999"}],
+            "paging": {
+                "next": "https://foreign.invalid/collect",
+                "cursors": {"after": "page-two"},
+            },
+        }
+
+    monkeypatch.setattr(service, "_get", get)
+    service._verify_phone(
+        {
+            "graph_version": "v25.0",
+            "phone_number_id": "100",
+            "account_id": "200",
+            "access_token": "fixture",
+            "app_secret": "fixture",
+        }
+    )
+    assert len(calls) == 3
+    assert calls[-1][0] == "https://graph.facebook.com/v25.0/200/phone_numbers"
+    assert calls[-1][1]["after"] == "page-two"
+
+
+def test_provider_response_size_is_bounded_and_stream_closed(monkeypatch):
+    from backend.infrastructure.http_deadline import MAX_RESPONSE_BYTES, post_json
+
+    class Oversized(httpx.AsyncByteStream):
+        closed = False
+        consumed = 0
+
+        async def __aiter__(self):
+            for _ in range(100):
+                self.consumed += 1
+                yield b"x" * 8192
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = Oversized()
+
+    async def send(self, request, **kwargs):
+        return httpx.Response(200, request=request, stream=stream)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    with pytest.raises(httpx.RequestError, match="response too large"):
+        post_json("https://fixture.invalid", headers={}, body={}, deadline=1)
+    assert stream.closed
+    assert stream.consumed == MAX_RESPONSE_BYTES // 8192 + 1
+
+
+def test_deadline_covers_streamed_body(monkeypatch):
+    from backend.infrastructure.http_deadline import post_json
+
+    class Slow(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                yield b" "
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = Slow()
+
+    async def send(self, request, **kwargs):
+        return httpx.Response(200, request=request, stream=stream)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    with pytest.raises(httpx.ReadTimeout):
+        post_json("https://fixture.invalid", headers={}, body={}, deadline=0.05)
+    assert stream.closed
+
+
+def test_streamed_compressed_response_is_decoded_once(monkeypatch):
+    import gzip
+
+    from backend.infrastructure.http_deadline import post_json
+
+    class Compressed(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield gzip.compress(b'{"ok":true}')
+
+    async def send(self, request, **kwargs):
+        return httpx.Response(
+            200,
+            request=request,
+            stream=Compressed(),
+            headers={"Content-Encoding": "gzip", "Retry-After": "42"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    result = post_json("https://fixture.invalid", headers={}, body={}, deadline=1)
+    assert result.json() == {"ok": True}
+    assert result.headers["Retry-After"] == "42"

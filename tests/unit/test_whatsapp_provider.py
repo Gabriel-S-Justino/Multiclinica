@@ -37,21 +37,12 @@ def test_cloud_adapter_fixed_endpoint_payload_and_failure_classification(
     calls = []
     material = uuid4().hex
 
-    class Client:
-        def __init__(self, **options):
-            assert options["follow_redirects"] is False and options["trust_env"] is False
+    async def send(self, request, **kwargs):
+        assert kwargs["stream"] is True and self.follow_redirects is False
+        calls.append((str(request.url), {"json": json.loads(request.content)}))
+        return httpx.Response(status, json=payload, request=request)
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, url, **kwargs):
-            calls.append((url, kwargs))
-            return httpx.Response(status, content=json.dumps(payload).encode())
-
-    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
     provider = CloudAPI("100", "v1.0", material)  # synthetic version, not a supported-version claim
     if error:
         with pytest.raises(ProviderFailure) as caught:
@@ -67,20 +58,10 @@ def test_cloud_adapter_fixed_endpoint_payload_and_failure_classification(
 
 
 def test_network_error_is_ambiguous(monkeypatch):
-    class Client:
-        def __init__(self, **options):
-            pass
+    async def send(self, request, **kwargs):
+        raise httpx.ReadTimeout("synthetic")
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, *args, **kwargs):
-            raise httpx.ReadTimeout("synthetic")
-
-    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
     with pytest.raises(ProviderFailure) as caught:
         CloudAPI("100", "v1.0", uuid4().hex).send_text("+15550000000", "Mensagem sintética")
     assert caught.value.ambiguous and not caught.value.retryable
@@ -102,11 +83,11 @@ def test_configuration_cannot_select_another_host_or_recipient_scheme(version, n
 def test_reschedule_uses_approved_template_and_positional_body(monkeypatch):
     captured = {}
 
-    async def post(self, url, **kwargs):
-        captured.update(kwargs["json"])
-        return httpx.Response(200, json={"messages": [{"id": "wamid-test"}]})
+    async def send(self, request, **kwargs):
+        captured.update(json.loads(request.content))
+        return httpx.Response(200, json={"messages": [{"id": "wamid-test"}]}, request=request)
 
-    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
     parameters = ["Dra. Ana", "15/12/2026", "14:30"]
     result = CloudAPI("100", "v1.0", uuid4().hex, callback_id="dispatch-fixture").send_reschedule(
         "+15550000000", parameters

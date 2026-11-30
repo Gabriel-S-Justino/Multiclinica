@@ -1,5 +1,6 @@
 import json
 import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -9,6 +10,7 @@ from pydantic import ValidationError
 from sqlalchemy import Engine, func, or_, select, text
 from sqlalchemy.orm import Session, aliased
 
+from backend.application.ai_boundary import Intent, SafeTurn, provider_menu_text
 from backend.application.messaging_flow import Flow
 from backend.application.messaging_intent import menu_intent
 from backend.application.messaging_session import contact_session
@@ -24,7 +26,7 @@ from backend.infrastructure.messaging_models import (
     MessagingSession,
 )
 from backend.infrastructure.models import AuditLog, Tenant
-from backend.infrastructure.portal_models import Message
+from backend.infrastructure.portal_models import IntegrationConfig, Message
 from backend.infrastructure.scheduling_models import (
     Appointment,
     Contact,
@@ -36,6 +38,35 @@ from backend.infrastructure.security import digest
 from backend.infrastructure.whatsapp import CloudAPI, ProviderFailure, WhatsAppProvider
 
 STATUS_MATCH_ATTEMPTS = 3
+
+
+@dataclass
+class MenuIntentRequest(Exception):
+    job_id: UUID
+    session_id: UUID
+    state_version: int
+    config_version: int
+    text: str
+    intent: Intent = Intent.UNKNOWN
+
+
+def provider_channel(db: Session, channel_id: UUID) -> MessagingChannel:
+    """Freeze delivery authorization without taking the clinic's scheduling lock."""
+    channel = channel_for(db, channel_id)
+    tenant = db.get(
+        Tenant, channel.tenant_id, populate_existing=True, with_for_update={"read": True}
+    )
+    db.refresh(channel, with_for_update={"read": True})
+    if not channel.active or not tenant or not tenant.active:
+        raise HTTPException(404, "channel_unavailable")
+    return channel
+
+
+def locked_contact(db: Session, contact_id: UUID) -> Contact | None:
+    active = db.scalar(
+        text("SELECT public.lock_messaging_contact(:contact)"), {"contact": contact_id}
+    )
+    return db.get(Contact, contact_id, populate_existing=True) if active else None
 
 
 def lock_channel(db: Session, channel_id: UUID) -> MessagingChannel:
@@ -136,6 +167,49 @@ def callback(db: Session, channel: MessagingChannel, payload: dict[str, Any]) ->
 
 
 def process_one(engine: Engine, settings: Settings, channel_id: UUID) -> bool:
+    try:
+        return _process_one(engine, settings, channel_id)
+    except MenuIntentRequest as request:
+        # The first transaction rolled back. No schedule lock or partially saved
+        # flow crosses provider I/O. Configuration and consent stay locked here.
+        with transaction(engine) as db:
+            channel = provider_channel(db, channel_id)
+            session = db.get(MessagingSession, request.session_id, with_for_update={"read": True})
+            state = (
+                db.scalar(
+                    select(ConversationState)
+                    .where(ConversationState.conversation_id == session.conversation_id)
+                    .with_for_update(read=True)
+                )
+                if session
+                else None
+            )
+            contact = locked_contact(db, session.contact_id) if session else None
+            if (
+                session
+                and not session.opted_out
+                and contact
+                and contact.active
+                and state
+                and state.version == request.state_version
+                and state.state == "MENU"
+            ):
+                request.intent = menu_intent(
+                    db,
+                    engine,
+                    settings,
+                    channel.tenant_id,
+                    session.id,
+                    str(request.job_id),
+                    request.text,
+                    expected_version=request.config_version,
+                )
+        return _process_one(engine, settings, channel_id, request)
+
+
+def _process_one(
+    engine: Engine, settings: Settings, channel_id: UUID, prepared: MenuIntentRequest | None = None
+) -> bool:
     with transaction(engine) as db:
         channel = lock_channel(db, channel_id)
         moment = now(db)
@@ -250,20 +324,40 @@ def process_one(engine: Engine, settings: Settings, channel_id: UUID) -> bool:
                                 "Recebemos uma mensagem anterior. Reconfirme a opção mais recente ou envie menu."
                             )
                     else:
+
+                        def classify(message: str) -> Intent:
+                            safe = provider_menu_text(SafeTurn(message, "MENU", frozenset(Intent)))
+                            config = db.scalar(
+                                select(IntegrationConfig).where(
+                                    IntegrationConfig.tenant_id == channel.tenant_id,
+                                    IntegrationConfig.provider == "ai",
+                                )
+                            )
+                            if (
+                                safe is None
+                                or config is None
+                                or config.verified_version != config.version
+                            ):
+                                return Intent.UNKNOWN
+                            if prepared is None:
+                                raise MenuIntentRequest(
+                                    job.id, session.id, state.version, config.version, safe
+                                )
+                            if (
+                                prepared.job_id == job.id
+                                and prepared.session_id == session.id
+                                and prepared.state_version == state.version
+                                and prepared.config_version == config.version
+                            ):
+                                return prepared.intent
+                            return Intent.UNKNOWN
+
                         try:
                             with db.begin_nested():
                                 flow.handle(
                                     payload["text"],
                                     payload["type"],
-                                    lambda message: menu_intent(
-                                        db,
-                                        engine,
-                                        settings,
-                                        channel.tenant_id,
-                                        session.id,
-                                        str(job.id),
-                                        message,
-                                    ),
+                                    classify,
                                 )
                                 db.flush()
                         except (SchedulingError, ValidationError, ValueError):
@@ -275,6 +369,8 @@ def process_one(engine: Engine, settings: Settings, channel_id: UUID) -> bool:
                         session.last_provider_at = provider_at
                     flow.save()
                 job.status, job.error_code, job.processed_at = "done", None, now(db)
+        except MenuIntentRequest:
+            raise
         except SchedulingError as error:
             job.error_code = error.code
             job.available_at = moment + timedelta(
@@ -384,9 +480,9 @@ def send_one(
         row.status, row.lease_until = "sending", moment + timedelta(seconds=60)
 
     with transaction(engine) as db:
-        channel = lock_channel(db, channel_id)
+        channel = provider_channel(db, channel_id)
         moment = now(db)
-        claimed = db.get(Dispatch, dispatch_id)
+        claimed = db.get(Dispatch, dispatch_id, with_for_update=True)
         if not claimed or claimed.status != "sending":
             return True
         row = claimed
@@ -399,19 +495,23 @@ def send_one(
         if not channel.send_enabled:
             row.status, row.lease_until = "pending", None
             return False
-        session, message = db.get(MessagingSession, row.session_id), db.get(Message, row.message_id)
+        session = db.get(MessagingSession, row.session_id, with_for_update={"read": True})
+        message = db.get(Message, row.message_id, with_for_update={"read": True})
         if not session or not message:
             row.status, row.error_code = "dead", "message_unavailable"
             return True
-        contact = db.get(Contact, session.contact_id)
+        contact = locked_contact(db, session.contact_id)
         in_window = bool(
             session.last_inbound_at and moment < session.last_inbound_at + timedelta(hours=24)
         )
         template = None
         if message.rescheduled_appointment_id:
-            appointment = db.get_one(Appointment, message.rescheduled_appointment_id)
+            appointment = db.get_one(
+                Appointment, message.rescheduled_appointment_id, with_for_update={"read": True}
+            )
             verified = db.scalar(
-                select(ContactPatientLink.id).where(
+                select(ContactPatientLink.id)
+                .where(
                     ContactPatientLink.tenant_id == channel.tenant_id,
                     ContactPatientLink.contact_id == session.contact_id,
                     ContactPatientLink.patient_id == appointment.patient_id,
@@ -421,6 +521,7 @@ def send_one(
                     ContactPatientLink.verified_at <= moment,
                     ContactPatientLink.verified_until > moment,
                 )
+                .with_for_update(read=True)
             )
             if (
                 not verified
@@ -465,7 +566,7 @@ def send_one(
             provider = CloudAPI(
                 channel.phone_number_id,
                 channel.graph_version,
-                credentials(db, settings, channel)["access_token"],
+                credentials(db, settings, channel, lock=True)["access_token"],
                 callback_id=str(row.id),
             )
         destination = unseal(
@@ -476,8 +577,18 @@ def send_one(
         )
         tenant_id, actor_id = channel.tenant_id, channel.actor_user_id
         result, failure = None, None
-        # Hold the clinic lock until I/O finishes, so pause, revocation and
-        # appointment changes cannot commit between authorization and send.
+        # Shared row locks preserve pause, consent and notice checks during I/O.
+        # Unrelated appointments can acquire the clinic schedule lock meanwhile.
+        config = db.scalar(
+            select(IntegrationConfig)
+            .where(
+                IntegrationConfig.tenant_id == channel.tenant_id,
+                IntegrationConfig.provider == "whatsapp",
+            )
+            .with_for_update(read=True)
+        )
+        row.config_version = config.version if config else None
+        row.attempted_at = now(db)
         try:
             result = (
                 provider.send_text(destination, content)

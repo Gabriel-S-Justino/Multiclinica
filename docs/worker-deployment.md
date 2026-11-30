@@ -6,7 +6,7 @@ O portal e a API rodam na Vercel. O processador de mensagens do WhatsApp roda à
 
 - Lê as mensagens recebidas pelo webhook, conduz o atendimento automático e consulta a IA quando a clínica ativou essa opção.
 - Envia as respostas pelo WhatsApp de cada clínica com o envio ativo.
-- Registra um sinal de vida a cada ciclo. A tela de Integrações usa esse sinal para avisar o dono da clínica quando o atendimento automático está fora do ar.
+- Atualiza o sinal de vida entre operações e durante a espera, com intervalo de referência de 30 segundos. Os canais se alternam entre rodadas de processamento. A tela de Integrações usa esse sinal para avisar o dono da clínica quando o atendimento automático está fora do ar.
 - A cada 10 minutos, apaga sessões, desafios de MFA, códigos de recuperação e contadores de tentativas que já venceram. Nenhum dado clínico é apagado nessa limpeza.
 
 O processador não abre porta HTTP e não precisa de domínio.
@@ -63,6 +63,8 @@ O comando lista, por canal, as mensagens recebidas e enviadas por estado e se o 
 Ao publicar uma versão nova, a hospedagem envia SIGTERM. O processador termina o ciclo em andamento e encerra sem interromper uma transação no meio. Mensagens que chegarem nesse intervalo ficam guardadas e são tratadas assim que a nova versão subir.
 
 Aplique as migrações do banco antes de atualizar o processador, como já é feito para o portal.
+
+As correções da revisão de IA e WhatsApp acrescentam a migração `0017`. Aplique-a antes de atualizar a API e o worker para essa versão. Ela registra a versão das credenciais em cada tentativa de envio e permite os bloqueios de contato usados durante as chamadas externas. [Antes, depois e validação das correções](reports/correcoes-ia-whatsapp-2026-11-30.md)
 
 ## Publicar os avisos de remarcação
 

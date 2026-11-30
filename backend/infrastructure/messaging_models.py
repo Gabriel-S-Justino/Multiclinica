@@ -96,6 +96,8 @@ class Dispatch(ClinicRecord):
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(String(60))
+    config_version: Mapped[int | None] = mapped_column()
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AIUsage(ClinicRecord):

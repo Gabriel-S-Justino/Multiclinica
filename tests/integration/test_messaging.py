@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from backend.application import ai_quota
@@ -251,29 +252,46 @@ def test_webhook_auth_before_parse_routing_and_persistent_dedup(messaging):
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
-def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkeypatch, provider):
+@pytest.mark.parametrize("invalidate_result", [None, "config", "conversation"])
+def test_configured_ai_routes_only_menu_and_preserves_fallback(
+    messaging, monkeypatch, provider, invalidate_result
+):
     p = messaging
     calls = []
-    original_post = httpx.AsyncClient.post
+    original_send = httpx.AsyncClient.send
 
-    async def fake_post(self, url, **kwargs):
+    async def fake_send(self, request, **kwargs):
+        url = str(request.url)
         if url != p.h.settings.ai_endpoints[provider] + "/chat/completions":
-            return await original_post(self, url, **kwargs)
-        calls.append(kwargs["json"])
-        # The admin write takes this same lock, so it cannot commit a revocation
-        # between loading the configuration and starting this provider request.
+            return await original_send(self, request, **kwargs)
+        body = json.loads(request.content)
+        calls.append(body)
+        # A different appointment can acquire the schedule lock during I/O.
+        # Revocation is ordered by the configuration row lock instead.
         with Session(p.h.runtime) as observer, observer.begin():
+            from backend.infrastructure.db import set_tenant
+
+            set_tenant(observer, p.h.ids["tenant"])
             assert (
                 observer.scalar(
                     text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
                     {"scope": f"clinic-schedule:{p.h.ids['tenant']}"},
                 )
-                is False
+                is True
             )
+            observer.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            with pytest.raises(OperationalError, match="lock timeout"):
+                observer.execute(
+                    select(IntegrationConfig)
+                    .where(
+                        IntegrationConfig.id == integration_id,
+                    )
+                    .with_for_update()
+                )
         if provider == "openai":
-            assert kwargs["json"]["store"] is False
+            assert body["store"] is False
         else:
-            assert kwargs["json"]["max_tokens"] == 128
+            assert body["max_tokens"] == 128
         return httpx.Response(
             200,
             request=httpx.Request("POST", url),
@@ -289,7 +307,7 @@ def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkey
             },
         )
 
-    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
     integration_id = uuid4()
     tenant_id = p.h.ids["tenant"]
     with Session(p.h.admin) as db, db.begin():
@@ -331,7 +349,21 @@ def test_configured_ai_routes_only_menu_and_preserves_fallback(messaging, monkey
         db.get(IntegrationConfig, integration_id).verified_version = 1
     assert p.step("quero marcar com Mariana")[0] == "MENU"
     assert not calls
-    assert p.step("quero marcar um horário")[0] == "SERVICE"
+    from backend.application import messaging_worker
+
+    apply_result = messaging_worker._process_one
+
+    def process_after_change(engine, settings, channel_id, prepared=None):
+        if prepared is not None and invalidate_result:
+            with Session(p.h.admin) as db, db.begin():
+                if invalidate_result == "config":
+                    db.get(IntegrationConfig, integration_id).version += 1
+                else:
+                    db.scalar(select(ConversationState)).version += 1
+        return apply_result(engine, settings, channel_id, prepared)
+
+    monkeypatch.setattr(messaging_worker, "_process_one", process_after_change)
+    assert p.step("quero marcar um horário")[0] == ("MENU" if invalidate_result else "SERVICE")
     assert len(calls) == 1
     p.step("menu")
     assert p.step("quero marcar outro horário")[0] == "MENU"
@@ -489,6 +521,84 @@ def test_outbox_window_consent_and_unknown_no_resend(messaging, mode):
         assert db.scalar(select(Dispatch.status)) == expected
     send_one(p.h.runtime, p.h.settings, p.channel_id, provider)
     assert provider.calls == (1 if mode in {"success", "ambiguous"} else 0)
+
+
+def test_send_keeps_consent_locked_without_holding_schedule_lock(messaging):
+    p = messaging
+    p.step("menu")
+    with Session(p.h.admin) as db, db.begin():
+        db.get(MessagingChannel, p.channel_id).send_enabled = True
+
+    class Inspect:
+        def send_text(self, destination, body):
+            with Session(p.h.admin) as observer, observer.begin():
+                assert observer.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
+                    {"scope": f"clinic-schedule:{p.h.ids['tenant']}"},
+                )
+            for model in (MessagingSession, MessagingChannel, IntegrationConfig):
+                with Session(p.h.admin) as observer, observer.begin():
+                    observer.execute(text("SET LOCAL lock_timeout = '100ms'"))
+                    with pytest.raises(OperationalError, match="lock timeout"):
+                        observer.execute(select(model).with_for_update())
+            return "wamid-lock-test"
+
+    assert send_one(p.h.runtime, p.h.settings, p.channel_id, Inspect())
+    with Session(p.h.admin) as db:
+        delivery = db.scalar(select(Dispatch))
+        assert delivery.status == "sent"
+        assert delivery.config_version == 1 and delivery.attempted_at is not None
+
+
+def test_contact_lock_is_tenant_scoped_without_granting_updates(messaging):
+    from backend.application.messaging_worker import locked_contact
+    from backend.infrastructure.db import set_tenant
+
+    p = messaging
+    with Session(p.h.runtime) as db, db.begin():
+        set_tenant(db, p.h.ids["tenant"])
+        assert locked_contact(db, p.h.ids["contact"]).active
+        assert not db.scalar(text("SELECT has_table_privilege(current_user, 'contacts', 'UPDATE')"))
+    with Session(p.h.runtime) as db, db.begin():
+        set_tenant(db, p.h.ids["other_tenant"])
+        assert locked_contact(db, p.h.ids["contact"]) is None
+
+
+def test_credential_alert_tracks_version_and_latest_verification(messaging):
+    from types import SimpleNamespace
+
+    from backend.application.integrations import Integrations
+
+    p = messaging
+    p.step("menu")
+    with Session(p.h.admin) as db, db.begin():
+        db.get(MessagingChannel, p.channel_id).send_enabled = True
+    rejected = FakeProvider(ProviderFailure("provider_unauthorized"))
+    assert send_one(p.h.runtime, p.h.settings, p.channel_id, rejected)
+
+    def health():
+        with Session(p.h.runtime) as db, db.begin():
+            from backend.infrastructure.db import set_tenant
+
+            set_tenant(db, p.h.ids["tenant"])
+            service = Integrations(SimpleNamespace(db=db, tenant_id=p.h.ids["tenant"]))
+            return service._health(db.get(MessagingChannel, p.channel_id), datetime.now(UTC))
+
+    assert health()["credentials_rejected"]
+    with Session(p.h.admin) as db, db.begin():
+        config = db.scalar(
+            select(IntegrationConfig).where(IntegrationConfig.provider == "whatsapp")
+        )
+        config.verified_version, config.verified_at = config.version, datetime.now(UTC)
+    assert not health()["credentials_rejected"]
+    assert health()["failed_deliveries"] == 1
+    with Session(p.h.admin) as db, db.begin():
+        dispatch = db.scalar(select(Dispatch))
+        dispatch.attempted_at = datetime.now(UTC) + timedelta(seconds=1)
+    assert health()["credentials_rejected"]
+    with Session(p.h.admin) as db, db.begin():
+        db.scalar(select(IntegrationConfig)).version += 1
+    assert not health()["credentials_rejected"]
 
 
 def test_parallel_ingest_and_process_has_one_effect(messaging):
@@ -809,21 +919,14 @@ def test_staff_reschedule_notice(messaging, mode, monkeypatch):
     if mode == "revoked_after_claim":
         from backend.application import messaging_worker
 
-        lock = messaging_worker.lock_channel
-        calls = 0
+        lock = messaging_worker.provider_channel
 
         def lock_with_concurrent_change(db, channel_id):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                with Session(h.admin) as admin, admin.begin():
-                    admin.execute(
-                        text("SELECT public.lock_schedule(:tenant)"), {"tenant": h.ids["tenant"]}
-                    )
-                    admin.scalar(select(ContactPatientLink)).revoked = True
+            with Session(h.admin) as admin, admin.begin():
+                admin.scalar(select(ContactPatientLink)).revoked = True
             return lock(db, channel_id)
 
-        monkeypatch.setattr(messaging_worker, "lock_channel", lock_with_concurrent_change)
+        monkeypatch.setattr(messaging_worker, "provider_channel", lock_with_concurrent_change)
 
     class Capture:
         def send_text(self, destination, text):

@@ -43,11 +43,13 @@ def active_channels(engine: Engine) -> list[UUID]:
 
 
 MAINTENANCE_INTERVAL_SECONDS = 600
+HEARTBEAT_INTERVAL_SECONDS = 30
 
 
 def run_worker(engine: Engine, settings: Settings, limit: int, interval: int) -> None:
     logger = logging.getLogger("clinic.messaging")
     last_maintenance = 0.0
+    last_heartbeat = 0.0
     stopping = False
 
     def stop(_signum: int, _frame: object) -> None:
@@ -58,9 +60,19 @@ def run_worker(engine: Engine, settings: Settings, limit: int, interval: int) ->
 
     signal.signal(signal.SIGTERM, stop)
     logger.info("Processador de mensagens iniciado")
+
+    def pulse() -> None:
+        nonlocal last_heartbeat
+        if time.monotonic() - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+            try:
+                heartbeat(engine)
+                last_heartbeat = time.monotonic()
+            except Exception:
+                logger.error("Falha ao registrar sinal de vida")
+
     while not stopping:
+        pulse()
         try:
-            heartbeat(engine)
             if time.monotonic() - last_maintenance >= MAINTENANCE_INTERVAL_SECONDS:
                 removed = purge_expired(engine)
                 last_maintenance = time.monotonic()
@@ -71,22 +83,31 @@ def run_worker(engine: Engine, settings: Settings, limit: int, interval: int) ->
             channels = active_channels(engine)
         except Exception:
             logger.error("Falha ao consultar canais")
-            time.sleep(interval)
-            continue
-        for channel_id in channels:
-            if stopping:
-                break
-            for operation in (process_one, send_one):
+            channels = []
+        pending = [
+            (channel_id, operation)
+            for channel_id in channels
+            for operation in (process_one, send_one)
+        ]
+        for _ in range(limit):
+            remaining = []
+            for channel_id, operation in pending:
+                if stopping:
+                    break
                 try:
-                    for _ in range(limit):
-                        if not operation(engine, settings, channel_id):
-                            break
+                    if operation(engine, settings, channel_id):
+                        remaining.append((channel_id, operation))
                 except Exception:
                     logger.error("Falha no executor %s, canal %s", operation.__name__, channel_id)
+                pulse()
+            pending = remaining
+            if stopping or not pending:
+                break
         for _ in range(interval):
             if stopping:
                 break
             time.sleep(1)
+            pulse()
     logger.info("Processador de mensagens encerrado")
 
 

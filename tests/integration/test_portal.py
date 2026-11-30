@@ -1088,13 +1088,16 @@ def test_owner_connects_whatsapp_end_to_end_from_portal(portal, monkeypatch):
     p.login()
     owned = {"numbers": ["100"]}
 
-    def fake_get(self, url, headers=None, params=None):
+    async def fake_get(self, request, **kwargs):
+        url, params = str(request.url.copy_with(query=None)), request.url.params
         assert params and "appsecret_proof" in params
         if url.endswith("/phone_numbers"):
-            return httpx.Response(200, json={"data": [{"id": n} for n in owned["numbers"]]})
-        return httpx.Response(200, json={"id": "100"})
+            return httpx.Response(
+                200, json={"data": [{"id": n} for n in owned["numbers"]]}, request=request
+            )
+        return httpx.Response(200, json={"id": "100"}, request=request)
 
-    monkeypatch.setattr(httpx.Client, "get", fake_get)
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_get)
     credentials = {
         "phone_number_id": "100",
         "account_id": "200",
@@ -1151,7 +1154,7 @@ def test_owner_connects_whatsapp_end_to_end_from_portal(portal, monkeypatch):
     assert whatsapp()["health"]["webhook_verified_at"] is None
     p.call("POST", "/v1/integrations/whatsapp/verify", {"version": 1}, expected=409)
     with monkeypatch.context() as patch:
-        patch.setattr(httpx.Client, "get", fake_get)
+        patch.setattr(httpx.AsyncClient, "send", fake_get)
         p.call("POST", "/v1/integrations/whatsapp/verify", {"version": 2}, expected=200)
     p.call("POST", "/v1/integrations/whatsapp/delivery", p.command(enabled=True), expected=409)
     handshake = p.client.get(

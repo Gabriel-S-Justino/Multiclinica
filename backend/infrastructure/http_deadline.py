@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 _dns = ThreadPoolExecutor(max_workers=4, thread_name_prefix="provider-dns")
+MAX_RESPONSE_BYTES = 64 * 1024
 
 
 class _ProviderLoop(asyncio.SelectorEventLoop):
@@ -34,6 +35,26 @@ def post_json(
     deadline: float,
     connect_timeout: float | None = None,
 ) -> httpx.Response:
+    return request_json(
+        "POST",
+        url,
+        headers=headers,
+        body=body,
+        deadline=deadline,
+        connect_timeout=connect_timeout,
+    )
+
+
+def request_json(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    body: dict[str, Any] | None = None,
+    params: dict[str, str] | None = None,
+    deadline: float,
+    connect_timeout: float | None = None,
+) -> httpx.Response:
     async def request() -> httpx.Response:
         async with asyncio.timeout(deadline):
             async with httpx.AsyncClient(
@@ -41,7 +62,23 @@ def post_json(
                 follow_redirects=False,
                 trust_env=False,
             ) as client:
-                return await client.post(url, headers=headers, json=body)
+                async with client.stream(
+                    method, url, headers=headers, json=body, params=params
+                ) as response:
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(content) + len(chunk) > MAX_RESPONSE_BYTES:
+                            raise httpx.RequestError("Provider response too large")
+                        content.extend(chunk)
+                    response_headers = response.headers.copy()
+                    for name in ("content-encoding", "content-length", "transfer-encoding"):
+                        response_headers.pop(name, None)
+                    return httpx.Response(
+                        response.status_code,
+                        headers=response_headers,
+                        content=bytes(content),
+                        request=response.request,
+                    )
 
     loop = _ProviderLoop()
     try:

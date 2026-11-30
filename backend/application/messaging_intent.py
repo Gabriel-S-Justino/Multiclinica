@@ -30,20 +30,28 @@ def menu_intent(
     session_id: UUID,
     event_key: str,
     message: str,
+    *,
+    expected_version: int | None = None,
 ) -> Intent:
     safe_text = provider_menu_text(SafeTurn(message, "MENU", ALLOWED_INTENTS))
     if safe_text is None:
         return Intent.UNKNOWN
     turn = SafeTurn(safe_text, "MENU", ALLOWED_INTENTS)
-    # process_one holds the same tenant schedule lock that integration writes take.
+    # Keep revocation ordered with the provider call, without a schedule lock.
     row = db.scalar(
-        select(IntegrationConfig).where(
+        select(IntegrationConfig)
+        .where(
             IntegrationConfig.tenant_id == tenant_id,
             IntegrationConfig.provider == "ai",
         )
+        .with_for_update(read=True)
     )
     # Never send patient text with credentials that have not passed verification.
-    if row is None or row.verified_version != row.version:
+    if (
+        row is None
+        or row.verified_version != row.version
+        or (expected_version is not None and row.version != expected_version)
+    ):
         return Intent.UNKNOWN
     try:
         values = json.loads(

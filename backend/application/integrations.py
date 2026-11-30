@@ -23,6 +23,7 @@ from backend.application.portal_commands import (
 )
 from backend.infrastructure.chat_intent import ChatIntent
 from backend.infrastructure.fields import seal, unseal
+from backend.infrastructure.http_deadline import request_json
 from backend.infrastructure.messaging_models import (
     Dispatch,
     InboundJob,
@@ -116,6 +117,7 @@ class Integrations:
         failures: dict[str, int] = {}
         oldest = processed = None
         dead = 0
+        credentials_rejected = False
         if channel is not None:
             jobs = (
                 select(InboundJob)
@@ -147,6 +149,27 @@ class Integrations:
                     .group_by(Dispatch.error_code)
                 ).tuples()
             }
+            config = self._config("whatsapp")
+            if config is not None:
+                verified_at = (
+                    config.verified_at if config.verified_version == config.version else None
+                )
+                credentials_rejected = bool(
+                    self.db.scalar(
+                        select(Dispatch.id)
+                        .join(MessagingSession, MessagingSession.id == Dispatch.session_id)
+                        .where(
+                            Dispatch.tenant_id == self.ctx.tenant_id,
+                            MessagingSession.channel_id == channel.id,
+                            Dispatch.status.in_(("dead", "unknown", "failed")),
+                            Dispatch.error_code == "provider_unauthorized",
+                            Dispatch.config_version == config.version,
+                            Dispatch.attempted_at
+                            >= max(moment - FAILURE_WINDOW, verified_at or config.updated_at),
+                        )
+                        .limit(1)
+                    )
+                )
         return {
             "worker_online": bool(seen and moment - seen <= WORKER_ONLINE_WINDOW),
             "worker_seen_at": seen.isoformat() if seen else None,
@@ -162,7 +185,7 @@ class Integrations:
             if oldest
             else None,
             "last_processed_at": processed.isoformat() if processed else None,
-            "credentials_rejected": bool(failures.get("provider_unauthorized")),
+            "credentials_rejected": credentials_rejected,
         }
 
     def list(self) -> dict[str, Any]:
@@ -495,14 +518,23 @@ class Integrations:
             },
         )
 
-    def _get(self, url: str, headers: dict[str, str], params: dict[str, str] | None) -> Any:
+    def _get(
+        self,
+        url: str,
+        headers: dict[str, str],
+        params: dict[str, str] | None,
+        *,
+        timeout: float = 8,
+    ) -> Any:
         try:
-            with httpx.Client(
-                timeout=httpx.Timeout(8, connect=3),
-                trust_env=False,
-                follow_redirects=False,
-            ) as client:
-                result = client.get(url, headers=headers, params=params)
+            result = request_json(
+                "GET",
+                url,
+                headers=headers,
+                params=params,
+                deadline=timeout,
+                connect_timeout=min(3, timeout),
+            )
         except httpx.HTTPError:
             raise PortalError("provider_unavailable", 503) from None
         if result.status_code != 200:
@@ -512,9 +544,57 @@ class Integrations:
         except ValueError:
             raise PortalError("provider_verification_failed", 409) from None
 
+    def _verify_phone(self, values: dict[str, str]) -> None:
+        deadline = time.monotonic() + 15
+        base = f"https://graph.facebook.com/{values['graph_version']}"
+        headers = {"Authorization": f"Bearer {values['access_token']}"}
+        proof = appsecret_proof(values["access_token"], values["app_secret"])
+        self._get(
+            f"{base}/{values['phone_number_id']}",
+            headers,
+            {"fields": "id,display_phone_number,verified_name", "appsecret_proof": proof},
+        )
+        params = {"fields": "id", "limit": "100", "appsecret_proof": proof}
+        cursors: set[str] = set()
+        for _ in range(50):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PortalError("provider_unavailable", 503)
+            numbers = self._get(
+                f"{base}/{values['account_id']}/phone_numbers",
+                headers,
+                params,
+                timeout=min(8, remaining),
+            )
+            if not isinstance(numbers, dict) or not isinstance(numbers.get("data"), list):
+                raise PortalError("provider_verification_failed", 409)
+            if any(
+                isinstance(item, dict) and str(item.get("id")) == values["phone_number_id"]
+                for item in numbers["data"]
+            ):
+                return
+            paging = numbers.get("paging") or {}
+            if not isinstance(paging, dict):
+                raise PortalError("provider_verification_failed", 409)
+            if not paging.get("next"):
+                raise PortalError("phone_not_in_account", 409)
+            page_cursors = paging.get("cursors")
+            cursor = page_cursors.get("after") if isinstance(page_cursors, dict) else None
+            if (
+                not isinstance(cursor, str)
+                or not 1 <= len(cursor) <= 2048
+                or not cursor.isprintable()
+                or cursor in cursors
+            ):
+                raise PortalError("provider_verification_failed", 409)
+            cursors.add(cursor)
+            # Use only the cursor. Never forward credentials to the supplied next URL.
+            params["after"] = cursor
+        raise PortalError("provider_unavailable", 503)
+
     def verify(self, provider: str, *, expected_version: int | None = None) -> dict[str, str]:
         """Confere as credenciais no provedor e registra a verificação desta versão."""
-        moment = self.ctx.validate(lock=provider == "ai", roles={"admin"}, recent=True)
+        self.ctx.validate(roles={"admin"}, recent=True)
         if provider not in PROVIDER_FIELDS:
             raise PortalError("invalid_integration_fields", 422)
         row = self.db.scalar(
@@ -533,28 +613,7 @@ class Integrations:
             raise PortalError("integration_incomplete", 409)
         self._validate_values(provider, values)
         if provider == "whatsapp":
-            base = f"https://graph.facebook.com/{values['graph_version']}"
-            headers = {"Authorization": f"Bearer {values['access_token']}"}
-            proof = appsecret_proof(values["access_token"], values["app_secret"])
-            # 1) O token e o segredo do app são válidos (a Meta recusa uma prova inválida).
-            self._get(
-                f"{base}/{values['phone_number_id']}",
-                headers,
-                {"fields": "id,display_phone_number,verified_name", "appsecret_proof": proof},
-            )
-            # 2) O número pertence à conta do WhatsApp Business informada.
-            numbers = self._get(
-                f"{base}/{values['account_id']}/phone_numbers",
-                headers,
-                {"fields": "id", "limit": "100", "appsecret_proof": proof},
-            )
-            listed = {
-                str(item.get("id"))
-                for item in (numbers.get("data") if isinstance(numbers, dict) else None) or []
-                if isinstance(item, dict)
-            }
-            if values["phone_number_id"] not in listed:
-                raise PortalError("phone_not_in_account", 409)
+            self._verify_phone(values)
         else:
             endpoint = self.ctx.settings.ai_endpoints[values["provider"]]
             if values.get("credential_endpoint") != endpoint:
@@ -618,7 +677,10 @@ class Integrations:
                     type(exc).__name__,
                 )
                 raise PortalError("ai_invalid_response", 409) from None
-        row.verified_version, row.verified_at = row.version, moment
+        row.verified_version, row.verified_at = (
+            row.version,
+            self.ctx.validate(roles={"admin"}, recent=True),
+        )
         self.ctx.audit(f"integration.{provider}_verified", row.id)
         return {"provider": provider, "status": "credentials_verified"}
 
