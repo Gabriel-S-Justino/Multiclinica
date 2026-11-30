@@ -15,7 +15,7 @@ O processador não abre porta HTTP e não precisa de domínio.
 
 O worker de produção fica na Railway, no projeto `multiclinica-worker`, serviço `processador-whatsapp`, ambiente `production`. [Abrir o serviço](https://railway.com/project/a422ffda-c129-4874-9452-b568b13b2c8e/service/4896d9a7-af01-4eb1-8533-a9f5c91ab198)
 
-Em 30 de novembro de 2026, foi publicado o commit `6c68084` da branch `main`, usando `Dockerfile.worker` e uma réplica. A inicialização e o heartbeat no banco foram conferidos. [Relatório da revisão de IA e WhatsApp](reports/revisao-ia-whatsapp-2026-11-30.md)
+Em 30 de novembro de 2026, foi publicado o commit `51857ed` da branch `main`, usando `Dockerfile.worker` e uma réplica. A inicialização e o heartbeat no banco foram conferidos após aplicar a migração `0017`. [Relatório das correções e da publicação](reports/correcoes-ia-whatsapp-2026-11-30.md)
 
 ## Configuração
 
@@ -64,7 +64,7 @@ Ao publicar uma versão nova, a hospedagem envia SIGTERM. O processador termina 
 
 Aplique as migrações do banco antes de atualizar o processador, como já é feito para o portal.
 
-As correções da revisão de IA e WhatsApp acrescentam a migração `0017`. Aplique-a antes de atualizar a API e o worker para essa versão. Ela registra a versão das credenciais em cada tentativa de envio e permite os bloqueios de contato usados durante as chamadas externas. [Antes, depois e validação das correções](reports/correcoes-ia-whatsapp-2026-11-30.md)
+As correções da revisão de IA e WhatsApp acrescentam a migração `0017`. Aplique-a antes de atualizar a API e o worker para essa versão. Ela registra a versão das credenciais em cada tentativa de envio e permite os bloqueios de contato usados durante as chamadas externas. A migração e a atualização dos dois serviços foram concluídas em produção em 30 de novembro de 2026. [Antes, depois e validação das correções](reports/correcoes-ia-whatsapp-2026-11-30.md)
 
 ## Publicar os avisos de remarcação
 

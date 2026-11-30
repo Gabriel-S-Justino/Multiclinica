@@ -42,7 +42,23 @@ A migração `0017_dispatch_credentials` acrescenta `config_version` e `attempte
 
 Antes de atualizar a API e o worker, aplique `alembic upgrade head` pelo processo de migração, usando as credenciais administrativas próprias dessa operação. O worker continua usando o papel de runtime.
 
-As versões de produção conferidas no relatório anterior estavam em `0016` e no commit `6c68084`. Este documento descreve as correções preparadas no repositório local. A publicação dessas correções em produção exige a migração `0017` e a atualização dos serviços.
+As versões de produção conferidas no relatório anterior estavam em `0016` e no commit `6c68084`. As correções foram publicadas no commit `51857edc7d03450547046a2362a2d599a276ca16`, na branch `main`.
+
+## Publicação em produção
+
+Em 30 de novembro de 2026, a migração foi validada primeiro em uma cópia isolada da branch de produção da Neon. As instruções de atualização foram extraídas diretamente da função `upgrade` da revisão Alembic `0017`, executadas pelo papel `clinic_migrator` em uma transação e acompanhadas da atualização de `alembic_version`. A transação conferiu a revisão anterior `0016` sob bloqueio antes de aplicar as alterações. A cópia temporária foi removida após a validação.
+
+Depois, o mesmo conjunto de instruções foi aplicado em produção antes da publicação do código no GitHub.
+
+| Componente | Publicação confirmada |
+|---|---|
+| Banco Neon | `alembic_version` em `0017`, com as duas novas colunas e a função de bloqueio de contato |
+| API Vercel | Deployment `dpl_DeLbRoGiXojqVoRt8Xr9Z9JH5grA`, do commit `51857ed`, pronto e associado ao domínio de produção |
+| Worker Railway | Deployment `c50776e1-2a97-4849-834e-7c9dfb2c086c`, do mesmo commit, ativo e com inicialização confirmada nos logs |
+| Saúde da API | `/v1/health` e `/v1/ready` retornaram HTTP 200 com `status` igual a `ok` |
+| Heartbeat | Às 15h52min20s, horário de Fortaleza, o banco registrava sinal do worker às 15h52min16s |
+
+Na conferência de produção havia zero canais ativos de WhatsApp e zero configurações de IA com a versão atual verificada. A homologação com mensagens reais permanece dependente da configuração e das credenciais de cada clínica.
 
 ## Verificação
 
